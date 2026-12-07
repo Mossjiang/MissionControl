@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","session_id":"sess-1","model":"internal-claude"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"I will inspect the repo."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.py"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":0.01,"num_turns":2}

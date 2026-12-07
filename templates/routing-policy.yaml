@@ -1,0 +1,10 @@
+# Deterministic sensitivity policy. No LLM classification.
+sensitive_labels:
+  - security
+  - internal-only
+  - 安全
+sensitive_projects:
+  - SEC
+sensitive_components:
+  - auth
+  - payment

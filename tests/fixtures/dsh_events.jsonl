@@ -1,0 +1,5 @@
+{"type":"session","session_id":"dsh-1","model":"Qwen/Qwen3.8-Flash-Next"}
+{"type":"status","status":"running","message":"starting"}
+{"type":"thinking","text":"checking the repository"}
+{"type":"text","text":"done"}
+{"type":"final","text":"OK","usage":{"input_tokens":10,"output_tokens":2}}

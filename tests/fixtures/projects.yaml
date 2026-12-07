@@ -1,0 +1,70 @@
+projects:
+  DEMO_PROJECT:
+    jira_projects: ["DEMO_PROJECT_KEY"]
+    repo_path: /mnt/d/workdir/demo-project
+    vcs: git
+    bootstrap:
+      type: git-init-from-directory
+      source: /mnt/d/workdir/demo-project
+      exclude: [".svn", "**/bin", "**/obj", "**/target", "data"]
+    workspace_root: /mnt/d/agent-worktrees/demo-project
+    final_submit: manual-svn
+    toolchain:
+      msbuild: 'C:\tools\MSBuild\Current\Bin\MSBuild.exe'
+      mvn: 'C:\tools\apache-maven\bin\mvn.cmd'
+    components:
+      java:
+        path: src.java
+        runtime: windows
+        build:
+          - {name: package, cwd: src.java/erp, command: 'mvn -DskipTests package', required: true, timeout_sec: 900}
+        tests:
+          - {name: unit-smoke, cwd: src.java/erp, command: 'mvn test -Dtest=EncryptionDecryptTest', required: true}
+          - {name: full, cwd: src.java/erp, command: 'mvn test', required: false, timeout_sec: 1800, requires: [oracle]}
+      dotnet:
+        path: src.dotnet
+        runtime: windows
+        build:
+          - {name: actfx, command: 'msbuild src.dotnet\ActFx\ActFx.sln /p:Configuration=Debug', required: true}
+          - {name: client, command: 'msbuild src.dotnet\DemoApp.sln /p:Configuration=Debug', required: true}
+        tests:
+          - {name: nunit, command: 'nunit3-console.exe src.dotnet\LibTest\bin\Debug\LibTest.dll', required: false, requires: [oracle, nunit-console]}
+      web:
+        path: src.web
+        runtime: windows
+        depends_on: [dotnet]
+        build:
+          - {name: web, command: 'msbuild src.web\DemoApp.sln /p:Configuration=Debug', required: true}
+    test_matrix:
+      mode: affected
+      fallback: all
+      include_dependents: true
+
+  DEMO_MULTI:
+    jira_projects: ["DEMO_MULTI"]
+    repo_path: /mnt/d/workdir/demo-project-nova
+    vcs: multi-repo
+    workspace_root: /mnt/d/agent-worktrees/demo-multi
+    workspace_bootstrap:
+      type: file-sync
+      exclude: ["node_modules", "dist", "bin", "obj"]
+    final_submit: manual
+    components:
+      backend:
+        path: backend
+        source_path: /mnt/d/workdir/demo-nova-sandbox/backend
+        runtime: windows
+        build:
+          - {name: build, command: 'dotnet build DemoApp.slnx', required: true}
+        tests:
+          - {name: unit, command: 'dotnet test DemoApp.slnx', required: true}
+      frontend:
+        path: frontend
+        source_path: /mnt/d/workdir/demo-project-nova/frontend
+        runtime: wsl
+        build:
+          - {name: typecheck, command: 'pnpm typecheck', required: true}
+        tests: []
+    test_matrix:
+      mode: affected
+      fallback: all

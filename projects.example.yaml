@@ -1,0 +1,58 @@
+# Example project registry. Copy to projects.yaml and replace the placeholders.
+# Paths must be reachable by the runtime that executes the component:
+#   windows -> a local Windows path (WSL: /mnt/<drive>/...)
+#   wsl     -> a path in the WSL filesystem
+projects:
+  DEMO_PROJECT:
+    jira_projects: ["DEMO"]
+    repo_path: /path/to/your/repository
+    vcs: git
+    workspace_root: /path/to/agent-workspaces/demo
+    final_submit: manual
+    toolchain:
+      msbuild: 'C:\Program Files\Microsoft Visual Studio\MSBuild\Current\Bin\MSBuild.exe'
+    components:
+      app:
+        path: src
+        runtime: wsl
+        build:
+          - {name: build, command: 'make build', required: true, timeout_sec: 900}
+        tests:
+          - {name: test, command: 'make test', required: true, timeout_sec: 900}
+    test_matrix:
+      mode: affected
+      fallback: all
+    sensitive_labels: ["security", "internal-only"]
+    default_template: standard
+    agents: [claude-code, dsh]
+
+  DEMO_MULTI:
+    jira_projects: ["DEMO2"]
+    repo_path: /path/to/your/multi-repo
+    vcs: multi-repo
+    workspace_root: /path/to/agent-workspaces/demo-multi
+    workspace_bootstrap:
+      type: file-sync
+      exclude: ["node_modules", "dist", "bin", "obj"]
+    final_submit: manual
+    components:
+      backend:
+        path: backend
+        source_path: /path/to/backend
+        runtime: windows
+        build:
+          - {name: build, command: 'dotnet build Demo.sln', required: true, timeout_sec: 900}
+        tests: []
+      frontend:
+        path: frontend
+        source_path: /path/to/frontend
+        runtime: wsl
+        build:
+          - {name: build, command: 'npm run build', required: true, timeout_sec: 900}
+        tests: []
+    test_matrix:
+      mode: affected
+      fallback: all
+    sensitive_labels: ["security", "internal-only"]
+    default_template: standard
+    agents: [claude-code, dsh]

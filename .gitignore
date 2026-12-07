@@ -1,0 +1,68 @@
+# Local agent / editor settings
+.claude/
+.codegraph/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.env
+!*.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.yaml
+.credentials.yaml
+
+# Python
+.venv/
+**/.venv/
+**/.phoenix-venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Runtime data and generated artifacts
+runs/
+**/runs_wt/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.log
+*.ndjson
+*.report.json
+*.patch
+
+# Frontend / Node
+node_modules/
+**/node_modules/
+dist/
+web/dist/
+web/node_modules/
+spikes/07_frontend_screenshots/out/
+
+# Local spike evidence can contain real Jira data, prompts, reports and screenshots.
+# Keep spikes on disk, but do not publish them with the application repo.
+spikes/
+
+# Internal pilot configuration, planning docs and project-specific scripts.
+# Public repository keeps sanitized examples instead.
+projects.yaml
+projects.pilot.yaml
+!tests/fixtures/projects.yaml
+docs/
+spec/
+tasks/
+scripts/
+tests/pilots/

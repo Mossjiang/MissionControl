@@ -1,0 +1,24 @@
+# Standard template: per-stage models can mix external and internal.
+name: standard
+sensitivity: standard
+internal_only: false
+orchestrator:
+  provider: deepseek
+  model: deepseek-chat
+  internal: false
+stages:
+  plan:
+    agent: claude-code
+    provider: anthropic
+    model: claude-sonnet
+    internal: false
+  dev:
+    agent: dsh
+    provider: automodel
+    model: Qwen/Qwen3.8-Flash-Next
+    internal: true
+  test:
+    agent: claude-code
+    provider: anthropic
+    model: claude-haiku
+    internal: false

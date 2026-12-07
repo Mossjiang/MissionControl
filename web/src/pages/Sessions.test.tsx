@@ -1,0 +1,159 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { vi } from 'vitest';
+
+import Sessions from './Sessions';
+
+const api = vi.hoisted(() => ({
+  fetchRuns: vi.fn(),
+  postRunAction: vi.fn(),
+  sendMessage: vi.fn(),
+  startRun: vi.fn(),
+}));
+
+vi.mock('../lib/api', () => ({
+  fetchRuns: api.fetchRuns,
+  postRunAction: api.postRunAction,
+  sendMessage: api.sendMessage,
+  startRun: api.startRun,
+  runEventsUrl: () => '/events',
+}));
+
+class FakeEventSource {
+  static instances: FakeEventSource[] = [];
+  listeners = new Map<string, EventListener>();
+  onopen: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(_url?: string) {
+    FakeEventSource.instances.push(this);
+  }
+  addEventListener(type: string, listener: EventListener) {
+    this.listeners.set(type, listener);
+  }
+  emit(type: string, payload: Record<string, unknown>) {
+    const listener = this.listeners.get(type);
+    listener?.({ data: JSON.stringify(payload) } as MessageEvent);
+  }
+  close() {}
+}
+
+test('lists active sessions and terminates one', async () => {
+  api.fetchRuns.mockResolvedValue([
+    {
+      run_id: 'DEMO-1',
+      status: 'in_progress',
+      stage: 'dev',
+      template: 'standard',
+      sensitive: false,
+      updated_at: '2026-12-07T00:00:00Z',
+      attempts: 1,
+      last_event_type: 'attempt_started',
+    },
+  ]);
+  api.postRunAction.mockResolvedValue({
+    run_id: 'DEMO-1',
+    action: 'abort',
+    accepted: true,
+  });
+  api.sendMessage.mockResolvedValue({
+    run_id: 'DEMO-1',
+    reply: 'ok',
+    status: 'success',
+    error: null,
+  });
+  vi.stubGlobal('EventSource', FakeEventSource);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <Sessions />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  expect(await screen.findByText('DEMO-1')).toBeInTheDocument();
+  fireEvent.click(screen.getByText('DEMO-1'));
+  expect(screen.getByText('Terminate')).toBeInTheDocument();
+  fireEvent.click(screen.getByText('Terminate'));
+
+  await waitFor(() =>
+    expect(api.postRunAction).toHaveBeenCalledWith('DEMO-1', 'abort'),
+  );
+
+  fireEvent.change(screen.getByRole('textbox'), {
+    target: { value: '测试通过了吗？' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+  await waitFor(() =>
+    expect(api.sendMessage).toHaveBeenCalledWith('DEMO-1', '测试通过了吗？'),
+  );
+});
+
+test('renders a plan gate in the session and approves it', async () => {
+  FakeEventSource.instances = [];
+  api.fetchRuns.mockResolvedValue([
+    {
+      run_id: 'DEMO-2',
+      status: 'planned',
+      stage: 'plan',
+      template: 'security',
+      sensitive: true,
+      updated_at: '2026-12-07T00:00:00Z',
+      attempts: 1,
+      last_event_type: 'gate_opened',
+    },
+  ]);
+  api.postRunAction.mockResolvedValue({
+    run_id: 'DEMO-2',
+    action: 'approve',
+    accepted: true,
+  });
+  vi.stubGlobal('EventSource', FakeEventSource);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <Sessions />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(await screen.findByText('DEMO-2'));
+  const source = FakeEventSource.instances.at(-1);
+  expect(source).toBeDefined();
+  act(() => {
+    source?.emit('attempt_finished', {
+      seq: 3,
+      type: 'attempt_finished',
+      stage: 'plan',
+      payload: {
+        stage: 'plan',
+        accepted: true,
+        plan_content: '# Plan\n\n修改入库单页面。',
+      },
+    });
+    source?.emit('gate_opened', {
+      seq: 4,
+      type: 'gate_opened',
+      stage: 'plan',
+      payload: { gate: 'plan', stage: 'plan' },
+    });
+  });
+
+  expect(await screen.findByText('计划已就绪，批准后进入 dev。')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Approve plan' }));
+
+  await waitFor(() =>
+    expect(api.postRunAction).toHaveBeenCalledWith('DEMO-2', 'approve', {
+      approved: true,
+    }),
+  );
+});

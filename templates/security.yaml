@@ -1,0 +1,26 @@
+# Security template: every entry (including the orchestrator) must be internal.
+# All stages use dsh + the internal automodel gateway so the pilot does not
+# depend on an external Anthropic-compatible endpoint.
+name: security
+sensitivity: internal-only
+internal_only: true
+orchestrator:
+  provider: automodel
+  model: Qwen/Qwen3.8-Flash-Next
+  internal: true
+stages:
+  plan:
+    agent: dsh
+    provider: automodel
+    model: Qwen/Qwen3.8-Flash-Next
+    internal: true
+  dev:
+    agent: dsh
+    provider: automodel
+    model: Qwen/Qwen3.8-Flash-Next
+    internal: true
+  test:
+    agent: dsh
+    provider: automodel
+    model: Qwen/Qwen3.8-Flash-Next
+    internal: true
