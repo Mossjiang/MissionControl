@@ -1,5 +1,7 @@
 # Jira Mission Control
 
+[简体中文](README.zh-CN.md)
+
 Local, single-user orchestration for Jira 6.0.5 tickets: read a ticket, route a
 task template to per-stage agents/models, run plan → dev → test in isolated
 workspaces, sync evidence back to Jira, and keep humans at the gates.
