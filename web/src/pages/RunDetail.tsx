@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Link, useParams } from 'react-router-dom';
 
 import { LogStream } from '../components/LogStream';
+import { Markdown } from '../components/Markdown';
 import { PromptPanel } from '../components/PromptPanel';
 import { RunGraph } from '../components/RunGraph';
 import { Timeline } from '../components/Timeline';
@@ -38,9 +39,9 @@ function latestEvent(events: RunEvent[], type: string): RunEvent | null {
 function Pre({ children }: { children: string | null }) {
   if (!children) return <p className="text-sm text-[var(--muted)]">No content yet.</p>;
   return (
-    <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-lg bg-[#fafaf7] p-3 text-xs leading-5">
-      {children}
-    </pre>
+    <div className="max-h-96 overflow-auto rounded-lg bg-[#fafaf7] p-3">
+      <Markdown content={children} />
+    </div>
   );
 }
 

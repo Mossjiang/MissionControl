@@ -149,6 +149,9 @@ test('renders a plan gate in the session and approves it', async () => {
   });
 
   expect(await screen.findByText('计划已就绪，批准后进入 dev。')).toBeInTheDocument();
+  expect(
+    await screen.findByRole('heading', { name: 'Plan' }),
+  ).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Approve plan' }));
 
   await waitFor(() =>

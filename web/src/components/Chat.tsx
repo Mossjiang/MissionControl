@@ -6,6 +6,7 @@ import { postRunAction, sendMessage, type RunEvent } from '../lib/api';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card';
+import { Markdown } from './Markdown';
 
 const HIDDEN_FROM_EVENT_LOG = new Set([
   'user_message',
@@ -330,13 +331,17 @@ export function Chat({
                   className={`flex ${mine ? 'justify-end' : 'justify-start'}`}
                 >
                   <div
-                    className={`max-w-[85%] whitespace-pre-wrap rounded-2xl px-3 py-2 text-sm ${
+                    className={`max-w-[85%] rounded-2xl px-3 py-2 text-sm ${
                       mine
-                        ? 'bg-[var(--accent)] text-white'
+                        ? 'whitespace-pre-wrap bg-[var(--accent)] text-white'
                         : 'border border-[var(--border)] bg-[#fafaf7]'
                     }`}
                   >
-                    {messageText(event)}
+                    {mine ? (
+                      messageText(event)
+                    ) : (
+                      <Markdown content={messageText(event)} emptyText="" />
+                    )}
                     {!mine && event.payload.error ? (
                       <p className="mt-1 text-[11px] text-[var(--danger)]">
                         {String(event.payload.error)}
@@ -406,12 +411,15 @@ export function Chat({
                     </pre>
                   ) : null}
                   {planContent ? (
-                    <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-white/70 p-3 text-xs leading-5">
-                      {planContent.slice(0, 2500)}
-                      {planContent.length > 2500
-                        ? '\n…（完整计划见 Open run）'
-                        : ''}
-                    </pre>
+                    <div className="mt-2 max-h-56 overflow-auto rounded-lg bg-white/70 p-3">
+                      <Markdown
+                        content={`${planContent.slice(0, 2500)}${
+                          planContent.length > 2500
+                            ? '\n\n…（完整计划见 Open run）'
+                            : ''
+                        }`}
+                      />
+                    </div>
                   ) : null}
                   {candidates.length > 0 ? (
                     <ul className="mt-2 list-inside list-disc text-xs text-[var(--muted)]">
