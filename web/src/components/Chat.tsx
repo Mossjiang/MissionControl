@@ -7,12 +7,23 @@ import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card';
 
-const HIDDEN_FROM_EVENT_LOG = new Set(['user_message', 'assistant_message']);
+const HIDDEN_FROM_EVENT_LOG = new Set([
+  'user_message',
+  'assistant_message',
+  'review_request',
+  'review_decision',
+]);
 const RETRY_MODE_LABELS: Record<string, string> = {
   'continue-from-patch': '继续应用上次 diff',
   'restart-clean': '从基线重来',
   'fix-in-dev': '回到 dev 修复',
   retry: '重新跑测试',
+};
+const ACTION_LABELS: Record<string, string> = {
+  approve: '已批准',
+  reject: '已拒绝',
+  retry: '要求重试',
+  abort: '已终止',
 };
 const LABELS: Record<string, string> = {
   project_resolved: '项目定位',
@@ -31,6 +42,18 @@ const LABELS: Record<string, string> = {
   action_failed: '操作失败',
 };
 
+type ReviewRequest = {
+  event: RunEvent;
+  gateSeq: number | null;
+  payload: Record<string, unknown>;
+  decision?: { event: RunEvent; text: string };
+};
+
+type ConversationItem =
+  | { kind: 'message'; seq: number; event: RunEvent }
+  | { kind: 'review'; seq: number; review: ReviewRequest }
+  | { kind: 'decision'; seq: number; event: RunEvent };
+
 function messageText(event: RunEvent): string {
   return typeof event.payload.message === 'string' ? event.payload.message : '';
 }
@@ -40,6 +63,96 @@ function latestEvent(events: RunEvent[], type: string): RunEvent | null {
     if (events[index].type === type) return events[index];
   }
   return null;
+}
+
+function textValue(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+function reviewMessage(payload: Record<string, unknown>): string {
+  const explicit = textValue(payload.message);
+  if (explicit) return explicit;
+  if (payload.gate === 'plan') return '计划已就绪，批准后进入 dev。';
+  if (payload.type === 'project_unresolved') {
+    return textValue(payload.question) ?? '项目未映射，等待人工选择。';
+  }
+  return textValue(payload.reason) ?? '阶段失败，等待人工决定重试或终止。';
+}
+
+function reviewLabel(payload: Record<string, unknown>): string {
+  if (payload.gate === 'plan') return 'plan gate';
+  if (payload.gate === 'retry') return 'retry gate';
+  if (payload.type === 'project_unresolved') return 'project mapping';
+  return 'review gate';
+}
+
+function decisionText(event: RunEvent): string {
+  const explicit = textValue(event.payload.message);
+  if (explicit) return explicit;
+  const action = String(event.payload.action ?? '');
+  return ACTION_LABELS[action] ?? '已处理';
+}
+
+function buildReviewRequests(events: RunEvent[]): ReviewRequest[] {
+  const explicit = events.filter((event) => event.type === 'review_request');
+  const source =
+    explicit.length > 0
+      ? explicit
+      : events.filter((event) => event.type === 'gate_opened');
+  const decisions = events.filter((event) => event.type === 'review_decision');
+  const resolutions = events.filter((event) => event.type === 'gate_resolved');
+  return source.map((event, index) => {
+    const payload = event.payload ?? {};
+    const gateSeq =
+      typeof payload.gate_seq === 'number' ? payload.gate_seq : event.seq;
+    const nextSeq = source[index + 1]?.seq ?? Number.POSITIVE_INFINITY;
+    const direct = decisions.find(
+      (candidate) => Number(candidate.payload.gate_seq) === gateSeq,
+    );
+    const fallback = resolutions.find(
+      (candidate) => candidate.seq > event.seq && candidate.seq < nextSeq,
+    );
+    const decisionEvent = direct ?? fallback;
+    return {
+      event,
+      gateSeq,
+      payload,
+      decision: decisionEvent
+        ? { event: decisionEvent, text: decisionText(decisionEvent) }
+        : undefined,
+    };
+  });
+}
+
+function planContentFor(review: ReviewRequest, events: RunEvent[]): string | null {
+  const attemptId = textValue(review.payload.plan_attempt_id);
+  const candidates = [...events]
+    .reverse()
+    .filter(
+      (event) =>
+        event.type === 'attempt_finished' &&
+        event.payload.stage === 'plan' &&
+        typeof event.payload.plan_content === 'string',
+    );
+  const planEvent = attemptId
+    ? candidates.find(
+        (event) => event.payload.attempt_id === attemptId,
+      )
+    : candidates[0];
+  return typeof planEvent?.payload.plan_content === 'string'
+    ? planEvent.payload.plan_content
+    : null;
+}
+
+function retrySummaryFor(
+  review: ReviewRequest,
+  fallback: RunEvent | null,
+): string {
+  const explicit =
+    textValue(review.payload.diff_summary) ??
+    textValue(review.payload.failure_summary);
+  if (explicit) return explicit;
+  return fallback ? String(fallback.payload.reason ?? '') : '';
 }
 
 export function Chat({
@@ -67,6 +180,34 @@ export function Chat({
   const timeline = events.filter(
     (event) => !HIDDEN_FROM_EVENT_LOG.has(event.type),
   );
+  const reviewRequests = buildReviewRequests(events);
+  const linkedDecisionSeqs = new Set(
+    reviewRequests
+      .map((review) => review.decision?.event.seq)
+      .filter((seq): seq is number => typeof seq === 'number'),
+  );
+  const orphanDecisions = events.filter(
+    (event) =>
+      event.type === 'review_decision' && !linkedDecisionSeqs.has(event.seq),
+  );
+  const conversation: ConversationItem[] = [
+    ...messages.map((event) => ({
+      kind: 'message' as const,
+      seq: event.seq,
+      event,
+    })),
+    ...reviewRequests.map((review) => ({
+      kind: 'review' as const,
+      seq: review.event.seq,
+      review,
+    })),
+    ...orphanDecisions.map((event) => ({
+      kind: 'decision' as const,
+      seq: event.seq,
+      event,
+    })),
+  ].sort((left, right) => left.seq - right.seq);
+
   const lastGateOpened = latestEvent(events, 'gate_opened');
   const lastGateResolved = latestEvent(events, 'gate_resolved');
   const activeGate =
@@ -75,44 +216,19 @@ export function Chat({
     (!lastGateResolved || lastGateOpened.seq > lastGateResolved.seq)
       ? lastGateOpened
       : null;
-  const planEvent = [...events]
-    .reverse()
-    .find(
-      (event) =>
-        event.type === 'attempt_finished' &&
-        event.payload.stage === 'plan' &&
-        typeof event.payload.plan_content === 'string',
-    );
-  const planContent =
-    typeof planEvent?.payload.plan_content === 'string'
-      ? planEvent.payload.plan_content
-      : null;
+  const activeReview = reviewRequests.find(
+    (review) => review.gateSeq === activeGate?.seq && !review.decision,
+  );
+  const defaultRetryMode =
+    textValue(activeReview?.payload.default_mode) ?? 'restart-clean';
   const failedEvent =
     latestEvent(events, 'attempt_finished')?.payload.accepted === false
       ? latestEvent(events, 'attempt_finished')
       : latestEvent(events, 'test_finished')?.payload.accepted === false
         ? latestEvent(events, 'test_finished')
         : null;
-  const retryFallback =
-    !activeGate && status === 'waiting_retry' && failedEvent !== null;
-  const retryGate = activeGate?.payload.gate === 'retry' || retryFallback;
   const sessionFailed = latestEvent(events, 'session_failed');
   const actionFailed = latestEvent(events, 'action_failed');
-  const retryPayload = activeGate?.payload ?? failedEvent?.payload ?? {};
-  const retryModes = Array.isArray(retryPayload.retry_modes)
-    ? retryPayload.retry_modes.map(String)
-    : [];
-  const defaultRetryMode =
-    typeof retryPayload.default_mode === 'string'
-      ? retryPayload.default_mode
-      : 'restart-clean';
-  const retrySummary =
-    typeof retryPayload.diff_summary === 'string' && retryPayload.diff_summary
-      ? retryPayload.diff_summary
-      : typeof retryPayload.failure_summary === 'string' &&
-          retryPayload.failure_summary
-        ? retryPayload.failure_summary
-        : '';
 
   useEffect(() => {
     setRetryMode(defaultRetryMode);
@@ -198,30 +314,187 @@ export function Chat({
       </CardHeader>
       <CardContent className="flex flex-1 flex-col gap-3 overflow-hidden">
         <div className="flex-1 space-y-3 overflow-auto pr-1">
-          {messages.length === 0 ? (
+          {conversation.length === 0 ? (
             <p className="text-sm text-[var(--muted)]">
               还没有对话。你可以直接问当前 run 的计划、改动、测试或 Jira
               回写情况。
             </p>
           ) : null}
-          {messages.map((event) => {
-            const mine = event.type === 'user_message';
+          {conversation.map((item) => {
+            if (item.kind === 'message') {
+              const event = item.event;
+              const mine = event.type === 'user_message';
+              return (
+                <div
+                  key={`${event.seq}-${event.type}`}
+                  className={`flex ${mine ? 'justify-end' : 'justify-start'}`}
+                >
+                  <div
+                    className={`max-w-[85%] whitespace-pre-wrap rounded-2xl px-3 py-2 text-sm ${
+                      mine
+                        ? 'bg-[var(--accent)] text-white'
+                        : 'border border-[var(--border)] bg-[#fafaf7]'
+                    }`}
+                  >
+                    {messageText(event)}
+                    {!mine && event.payload.error ? (
+                      <p className="mt-1 text-[11px] text-[var(--danger)]">
+                        {String(event.payload.error)}
+                      </p>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            }
+
+            if (item.kind === 'decision') {
+              return (
+                <div
+                  key={`${item.event.seq}-decision`}
+                  className="flex justify-end"
+                >
+                  <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl bg-[var(--accent)] px-3 py-2 text-sm text-white">
+                    {decisionText(item.event)}
+                  </div>
+                </div>
+              );
+            }
+
+            const review = item.review;
+            const payload = review.payload;
+            const gate = String(payload.gate ?? '');
+            const isActionable =
+              !review.decision &&
+              review.gateSeq === activeGate?.seq &&
+              dismissedGate !== activeGate?.seq;
+            const planContent =
+              gate === 'plan' ? planContentFor(review, events) : null;
+            const summary =
+              gate === 'retry' ? retrySummaryFor(review, failedEvent) : '';
+            const retryModes = Array.isArray(payload.retry_modes)
+              ? payload.retry_modes.map(String)
+              : [];
+            const candidates = Array.isArray(payload.candidates)
+              ? payload.candidates.filter(
+                  (candidate): candidate is Record<string, unknown> =>
+                    typeof candidate === 'object' && candidate !== null,
+                )
+              : [];
             return (
               <div
-                key={`${event.seq}-${event.type}`}
-                className={`flex ${mine ? 'justify-end' : 'justify-start'}`}
+                key={`${review.event.seq}-review`}
+                className="flex justify-start"
               >
-                <div
-                  className={`max-w-[85%] whitespace-pre-wrap rounded-2xl px-3 py-2 text-sm ${
-                    mine
-                      ? 'bg-[var(--accent)] text-white'
-                      : 'border border-[var(--border)] bg-[#fafaf7]'
-                  }`}
-                >
-                  {messageText(event)}
-                  {!mine && event.payload.error ? (
-                    <p className="mt-1 text-[11px] text-[var(--danger)]">
-                      {String(event.payload.error)}
+                <div className="max-w-[90%] rounded-2xl border border-[var(--warning)] bg-[#fff8ec] p-3 text-sm">
+                  <div className="flex items-center gap-2">
+                    <Badge
+                      tone={gate === 'retry' ? 'danger' : 'warning'}
+                    >
+                      {review.decision ? '已处理' : '等待审核'}
+                    </Badge>
+                    <span className="text-xs text-[var(--muted)]">
+                      {reviewLabel(payload)}
+                      {payload.stage ? ` · ${String(payload.stage)}` : ''}
+                    </span>
+                  </div>
+                  <p className="mt-2 whitespace-pre-wrap font-medium">
+                    {reviewMessage(payload)}
+                  </p>
+                  {summary ? (
+                    <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-white/70 p-3 text-xs leading-5">
+                      {summary.slice(0, 3000)}
+                    </pre>
+                  ) : null}
+                  {planContent ? (
+                    <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-white/70 p-3 text-xs leading-5">
+                      {planContent.slice(0, 2500)}
+                      {planContent.length > 2500
+                        ? '\n…（完整计划见 Open run）'
+                        : ''}
+                    </pre>
+                  ) : null}
+                  {candidates.length > 0 ? (
+                    <ul className="mt-2 list-inside list-disc text-xs text-[var(--muted)]">
+                      {candidates.map((candidate) => (
+                        <li key={String(candidate.project_id)}>
+                          {String(candidate.project_id)}
+                          {Array.isArray(candidate.components)
+                            ? ` · ${candidate.components.join(', ')}`
+                            : ''}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  {review.decision ? (
+                    <p className="mt-2 text-xs text-[var(--muted)]">
+                      人工操作：{review.decision.text}
+                    </p>
+                  ) : isActionable && gate === 'plan' ? (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        onClick={() => void act('approve')}
+                        disabled={acting !== null}
+                      >
+                        Approve plan
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void act('reject')}
+                        disabled={acting !== null}
+                      >
+                        Reject
+                      </Button>
+                      <Link
+                        className="inline-flex h-7 items-center px-2 text-xs text-[var(--accent)] hover:underline"
+                        to={`/runs/${runId}`}
+                      >
+                        查看完整证据
+                      </Link>
+                    </div>
+                  ) : isActionable && gate === 'retry' ? (
+                    <>
+                      {retryModes.length > 1 ? (
+                        <div className="mt-2 flex flex-wrap gap-3 text-xs">
+                          {retryModes.map((mode) => (
+                            <label key={mode} className="flex items-center gap-1">
+                              <input
+                                type="radio"
+                                name={`retry-mode-${review.event.seq}`}
+                                checked={retryMode === mode}
+                                onChange={() => setRetryMode(mode)}
+                              />
+                              {RETRY_MODE_LABELS[mode] ?? mode}
+                            </label>
+                          ))}
+                        </div>
+                      ) : null}
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        <Button
+                          size="sm"
+                          onClick={() =>
+                            void act('retry', { mode: retryMode })
+                          }
+                          disabled={acting !== null}
+                        >
+                          Retry
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          onClick={() => void act('abort')}
+                          disabled={acting !== null}
+                        >
+                          Abort
+                        </Button>
+                      </div>
+                    </>
+                  ) : !review.decision ? (
+                    <p className="mt-2 text-xs text-[var(--muted)]">
+                      {gate === 'plan' || gate === 'retry'
+                        ? '当前已有更新的审核请求，请处理最新的消息。'
+                        : '该审核请求需要在对应控制入口处理。'}
                     </p>
                   ) : null}
                 </div>
@@ -239,98 +512,6 @@ export function Chat({
               <p className="mt-1 whitespace-pre-wrap">
                 {String(sessionFailed.payload.reason ?? '')}
               </p>
-            </div>
-          ) : null}
-          {activeGate?.payload.gate === 'plan' ? (
-            <div className="rounded-xl border border-[var(--warning)] bg-[#fff8ec] p-3 text-sm">
-              <div className="flex items-center gap-2">
-                <Badge tone="warning">等待审批</Badge>
-                <span className="text-xs text-[var(--muted)]">plan gate</span>
-              </div>
-              <p className="mt-2 font-medium">计划已就绪，批准后进入 dev。</p>
-              {planContent ? (
-                <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-white/70 p-3 text-xs leading-5">
-                  {planContent.slice(0, 2500)}
-                  {planContent.length > 2500 ? '\n…（完整计划见 Open run）' : ''}
-                </pre>
-              ) : null}
-              <div className="mt-2 flex flex-wrap gap-2">
-                <Button
-                  size="sm"
-                  onClick={() => void act('approve')}
-                  disabled={acting !== null}
-                >
-                  Approve plan
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => void act('reject')}
-                  disabled={acting !== null}
-                >
-                  Reject
-                </Button>
-                <Link
-                  className="inline-flex h-7 items-center px-2 text-xs text-[var(--accent)] hover:underline"
-                  to={`/runs/${runId}`}
-                >
-                  查看完整证据
-                </Link>
-              </div>
-            </div>
-          ) : null}
-          {retryGate ? (
-            <div className="rounded-xl border border-[var(--danger)] bg-[#fdf1f1] p-3 text-sm">
-              <div className="flex items-center gap-2">
-                <Badge tone="danger">等待处理</Badge>
-                <span className="text-xs text-[var(--muted)]">
-                  retry gate · {String(activeGate?.payload.stage ?? failedEvent?.stage ?? '')}
-                </span>
-              </div>
-              <p className="mt-2 whitespace-pre-wrap">
-                {String(
-                  activeGate?.payload.reason ??
-                    failedEvent?.payload.reason ??
-                    '阶段失败，等待重试或终止。',
-                )}
-              </p>
-              {retrySummary ? (
-                <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-white/70 p-3 text-xs leading-5">
-                  {retrySummary.slice(0, 3000)}
-                </pre>
-              ) : null}
-              {retryModes.length > 1 ? (
-                <div className="mt-2 flex flex-wrap gap-3 text-xs">
-                  {retryModes.map((mode) => (
-                    <label key={mode} className="flex items-center gap-1">
-                      <input
-                        type="radio"
-                        name={`retry-mode-${runId}`}
-                        checked={retryMode === mode}
-                        onChange={() => setRetryMode(mode)}
-                      />
-                      {RETRY_MODE_LABELS[mode] ?? mode}
-                    </label>
-                  ))}
-                </div>
-              ) : null}
-              <div className="mt-2 flex flex-wrap gap-2">
-                <Button
-                  size="sm"
-                  onClick={() => void act('retry', { mode: retryMode })}
-                  disabled={acting !== null}
-                >
-                  Retry
-                </Button>
-                <Button
-                  size="sm"
-                  variant="danger"
-                  onClick={() => void act('abort')}
-                  disabled={acting !== null}
-                >
-                  Abort
-                </Button>
-              </div>
             </div>
           ) : null}
           {actionError ? (

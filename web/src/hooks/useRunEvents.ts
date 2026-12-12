@@ -19,6 +19,8 @@ const EVENT_TYPES = [
   'session_failed',
   'gate_opened',
   'gate_resolved',
+  'review_request',
+  'review_decision',
   'action_failed',
 ];
 

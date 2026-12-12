@@ -17,6 +17,7 @@ from app.config.locator import ProjectLocator
 from app.config.loader import ProjectRegistry
 from app.evaluation.tracing import TracingSession, add_attrs
 from app.evidence.screenshots import ScreenshotEvidence
+from app.events.models import Event
 from app.events.store import EventStore
 from app.execution.attempt import AgentExecutor, AgentRunSpec, AttemptRunner, AttemptSpec
 from app.execution.clone_workspace import CloneWorkspace
@@ -165,10 +166,10 @@ class OrchestratorRuntime:
         *,
         stage: str | None = None,
         attempt_id: str | None = None,
-    ) -> None:
+    ) -> Event | None:
         if self.event_store is None:
-            return
-        self.event_store.append(
+            return None
+        return self.event_store.append(
             run_id,
             event_type,
             payload,
@@ -182,7 +183,7 @@ class OrchestratorRuntime:
             value = value if isinstance(value, dict) else {}
             gate = value.get("gate")
             stage = value.get("stage") or ("plan" if gate == "plan" else None)
-            self._append(
+            gate_event = self._append(
                 run_id,
                 "gate_opened",
                 {
@@ -197,6 +198,51 @@ class OrchestratorRuntime:
                     "retry_modes": value.get("retry_modes") or [],
                     "default_mode": value.get("default_mode"),
                     "options": value.get("options") or [],
+                },
+                stage=stage,
+                attempt_id=value.get("attempt_id"),
+            )
+            if gate_event is None:
+                continue
+            plan = value.get("plan")
+            plan_attempt_id = (
+                plan.get("attempt_id") if isinstance(plan, dict) else None
+            )
+            if gate == "plan":
+                review_message = "计划已就绪，批准后进入 dev。"
+            elif gate == "retry":
+                review_message = (
+                    f"阶段 {stage or '当前阶段'} 失败，等待人工决定重试或终止。"
+                )
+            elif value.get("type") == "project_unresolved":
+                review_message = str(
+                    value.get("question") or "项目未映射，等待人工选择。"
+                )
+            else:
+                review_message = "等待人工审核。"
+            self._append(
+                run_id,
+                "review_request",
+                {
+                    "message": review_message,
+                    "review_type": value.get("type") or "gate",
+                    "gate": gate,
+                    "stage": stage,
+                    "attempt_id": value.get("attempt_id"),
+                    "plan_attempt_id": plan_attempt_id,
+                    "question": value.get("question"),
+                    "reason": value.get("reason"),
+                    "options": value.get("options") or [],
+                    "retry_modes": value.get("retry_modes") or [],
+                    "default_mode": value.get("default_mode"),
+                    "diff_summary": value.get("diff_summary"),
+                    "failure_summary": value.get("failure_summary"),
+                    "failed_checks": value.get("failed_checks") or [],
+                    "report_ref": value.get("report_ref"),
+                    "jira_key": value.get("jira_key"),
+                    "issue_key": value.get("issue_key"),
+                    "candidates": value.get("candidates") or [],
+                    "gate_seq": gate_event.seq,
                 },
                 stage=stage,
                 attempt_id=value.get("attempt_id"),

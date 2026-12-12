@@ -164,6 +164,29 @@ def test_action_calls_controller(client, action: str) -> None:
     assert controller.calls[-1][1]["run_id"] == "run-1"
 
 
+def test_action_appends_a_review_decision_message(client) -> None:
+    test_client, store, _ = client
+    gate = store.append(
+        "run-1",
+        "gate_opened",
+        {"gate": "plan", "stage": "plan"},
+        stage="plan",
+    )
+
+    response = test_client.post(
+        "/runs/run-1/actions",
+        json={"action": "approve", "decision": {"approved": True}},
+    )
+
+    assert response.status_code == 200
+    decision = next(
+        event for event in store.list_events("run-1") if event.type == "review_decision"
+    )
+    assert decision.payload["action"] == "approve"
+    assert decision.payload["gate_seq"] == gate.seq
+    assert decision.payload["message"] == "人工已批准计划。"
+
+
 def test_invalid_action_is_rejected_without_calling_controller(client) -> None:
     test_client, _, controller = client
 

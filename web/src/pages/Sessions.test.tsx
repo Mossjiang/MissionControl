@@ -157,3 +157,67 @@ test('renders a plan gate in the session and approves it', async () => {
     }),
   );
 });
+
+test('renders review requests and human decisions as session messages', async () => {
+  FakeEventSource.instances = [];
+  api.fetchRuns.mockResolvedValue([
+    {
+      run_id: 'DEMO-3',
+      status: 'waiting_retry',
+      stage: 'dev',
+      template: 'standard',
+      sensitive: false,
+      updated_at: '2026-12-07T00:00:00Z',
+      attempts: 2,
+      last_event_type: 'review_decision',
+    },
+  ]);
+  api.postRunAction.mockResolvedValue({
+    run_id: 'DEMO-3',
+    action: 'retry',
+    accepted: true,
+  });
+  vi.stubGlobal('EventSource', FakeEventSource);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <Sessions />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(await screen.findByText('DEMO-3'));
+  const source = FakeEventSource.instances.at(-1);
+  act(() => {
+    source?.emit('review_request', {
+      seq: 5,
+      type: 'review_request',
+      stage: 'dev',
+      payload: {
+        message: 'dev 阶段失败，等待人工决定。',
+        gate: 'retry',
+        stage: 'dev',
+        gate_seq: 4,
+        retry_modes: ['continue-from-patch', 'restart-clean'],
+      },
+    });
+    source?.emit('review_decision', {
+      seq: 6,
+      type: 'review_decision',
+      stage: 'dev',
+      payload: {
+        message: '人工要求重试（continue-from-patch）。',
+        action: 'retry',
+        gate_seq: 4,
+      },
+    });
+  });
+
+  expect(await screen.findByText('dev 阶段失败，等待人工决定。')).toBeInTheDocument();
+  expect(screen.getByText('人工操作：人工要求重试（continue-from-patch）。')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+});

@@ -57,6 +57,8 @@ async def post_message(
                     "knowledge_retrieved",
                     "gate_opened",
                     "gate_resolved",
+                    "review_request",
+                    "review_decision",
                     "session_failed",
                     "action_failed",
                 )

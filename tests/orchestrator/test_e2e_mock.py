@@ -254,6 +254,12 @@ async def test_mock_run_end_to_end(demo: dict, tmp_path: Path) -> None:
     assert event_types.count("gate_resolved") == 1
     gate = next(event for event in store.list_events("run-1") if event.type == "gate_opened")
     assert gate.payload["gate"] == "plan"
+    review = next(
+        event for event in store.list_events("run-1") if event.type == "review_request"
+    )
+    assert review.payload["gate"] == "plan"
+    assert review.payload["message"] == "计划已就绪，批准后进入 dev。"
+    assert review.payload["gate_seq"] == gate.seq
     assert result["dev"]["accepted"] is True
     assert result["test"]["accepted"] is True
     assert [call[0] for call in jira.calls] == ["add_comment", "transition"]
