@@ -49,10 +49,12 @@ class FakeExecutor:
     def __init__(self, behavior: str, artifact_dir: Path) -> None:
         self.behavior = behavior
         self.artifact_dir = artifact_dir
+        self.seen: list[str] = []
 
     def run(self, spec, *, cwd: Path, log_path: Path, cancel_event=None):
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text("fake agent\n", encoding="utf-8")
+        self.seen.append((cwd / "src" / "app.py").read_text(encoding="utf-8"))
         if self.behavior == "fail":
             return CommandResult(
                 runtime="fake",
@@ -63,6 +65,22 @@ class FakeExecutor:
                 stdout="",
                 stderr="boom",
                 duration_ms=1,
+            )
+        if self.behavior == "budget":
+            (cwd / "src" / "app.py").write_text("RETRY = 3\n", encoding="utf-8")
+            return CommandResult(
+                runtime="fake",
+                command="fake",
+                cwd=str(cwd),
+                status="tool_budget_exceeded",
+                exit_code=None,
+                stdout="",
+                stderr="",
+                duration_ms=1,
+                turns=30,
+                tool_calls=40,
+                cap_hit="max_tool_calls",
+                cost_usd=1.25,
             )
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
         if self.behavior not in ("missing",):
@@ -111,6 +129,7 @@ def make_spec(
     stage: str = "dev",
     required: list[str] | None = None,
     test_plan: TestPlan | None = None,
+    initial_patch: str | None = None,
 ) -> AttemptSpec:
     artifact_dir = tmp_path / "artifacts" / "a1"
     return AttemptSpec(
@@ -122,6 +141,7 @@ def make_spec(
         artifact_dir=artifact_dir,
         required_artifacts=required if required is not None else ["diff_summary.md"],
         test_plan=test_plan,
+        initial_patch=initial_patch,
     )
 
 
@@ -173,6 +193,50 @@ def test_failed_agent_is_rejected(repo: Path, base_commit: str, tmp_path: Path) 
 
     assert result.accepted is False
     assert "agent" in result.reason
+
+
+def test_tool_budget_stop_checkpoints_patch_and_manifest(
+    repo: Path, base_commit: str, tmp_path: Path
+) -> None:
+    artifact_dir = tmp_path / "artifacts" / "a1"
+    runner = AttemptRunner(
+        GitWorkspace(repo, tmp_path / "worktrees"),
+        executor=FakeExecutor("budget", artifact_dir),
+        synthesize_manifest=True,
+    )
+
+    result = runner.run(make_spec(repo, base_commit, tmp_path))
+
+    assert result.accepted is False
+    assert result.failure_class == "dev_tool_budget_exceeded"
+    assert "dev_tool_budget_exceeded" in result.reason
+    assert result.cap_hit == "max_tool_calls"
+    assert result.tool_calls == 40
+    assert result.turns == 30
+    assert result.cost_usd == 1.25
+
+    patch = (artifact_dir / "failed.patch").read_text(encoding="utf-8")
+    assert "+RETRY = 3" in patch
+    assert (artifact_dir / "failed_diff.md").exists()
+    failure = json.loads(
+        (artifact_dir / "failure.json").read_text(encoding="utf-8")
+    )
+    assert failure["classes"][0] == "dev_tool_budget_exceeded"
+    assert failure["tool_calls"] == 40
+    assert failure["checkpoint_commit"]
+
+    # The harness checkpoint commits the agent's leftover edits, so the
+    # attempt cannot end budget-exhausted, dirty, and without a manifest.
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=result.worktree_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert status.stdout.strip() == ""
+    assert result.result_commit != base_commit
+    assert (artifact_dir / "manifest.json").exists()
 
 
 def test_mismatched_result_commit_is_rejected(
@@ -262,6 +326,57 @@ def test_windows_dsh_executor_runs_through_cmd(tmp_path: Path) -> None:
     assert result.status == "success"
     assert "hello" in result.stdout
     assert result.runtime == "windows-dsh"
+
+
+def test_continue_from_patch_applies_diff_before_the_agent(
+    repo: Path, base_commit: str, tmp_path: Path
+) -> None:
+    workspace = GitWorkspace(repo, tmp_path / "worktrees")
+    source = workspace.prepare("source", base_commit)
+    (source.path / "src" / "app.py").write_text("RETRY = 3\n", encoding="utf-8")
+    workspace.stage_all(source)
+    patch = workspace.diff_staged(source)
+
+    artifact_dir = tmp_path / "artifacts" / "a1"
+    executor = FakeExecutor("good", artifact_dir)
+    runner = AttemptRunner(
+        GitWorkspace(repo, tmp_path / "worktrees"),
+        executor=executor,
+    )
+
+    result = runner.run(
+        make_spec(repo, base_commit, tmp_path, initial_patch=patch)
+    )
+
+    assert result.accepted is True
+    assert executor.seen == ["RETRY = 3\n"]
+
+
+def test_patch_apply_failure_is_explicit_and_skips_the_agent(
+    repo: Path, base_commit: str, tmp_path: Path
+) -> None:
+    class ExplodingExecutor:
+        def run(self, spec, *, cwd: Path, log_path: Path, cancel_event=None):
+            raise AssertionError("agent must not run when the patch is invalid")
+
+    artifact_dir = tmp_path / "artifacts" / "a1"
+    runner = AttemptRunner(
+        GitWorkspace(repo, tmp_path / "worktrees"),
+        executor=ExplodingExecutor(),
+    )
+
+    result = runner.run(
+        make_spec(repo, base_commit, tmp_path, initial_patch="not a patch")
+    )
+
+    assert result.accepted is False
+    assert result.failure_class == "patch_apply_failed"
+    assert "patch_apply_failed" in result.reason
+    failure = json.loads(
+        (artifact_dir / "failure.json").read_text(encoding="utf-8")
+    )
+    assert failure["classes"] == ["patch_apply_failed"]
+    assert (artifact_dir / "failed.patch").read_text(encoding="utf-8") == "not a patch"
 
 
 def test_plan_stage_does_not_require_a_commit(

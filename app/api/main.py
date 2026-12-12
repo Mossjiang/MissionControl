@@ -17,7 +17,8 @@ from app.events.store import EventBus, EventStore
 
 def create_app(context: AppContext | None = None) -> FastAPI:
     if context is None:
-        store = EventStore(Path("runs") / "events.sqlite")
+        runs_root = Path(os.environ.get("RUNS_ROOT", "runs")).expanduser().resolve()
+        store = EventStore(runs_root / "events.sqlite")
         bus = EventBus(store)
         controller = None
         chat = None
@@ -37,7 +38,7 @@ def create_app(context: AppContext | None = None) -> FastAPI:
             store=store,
             bus=bus,
             controller=controller,
-            runs_root=Path(os.environ.get("RUNS_ROOT", "runs")),
+            runs_root=runs_root,
             chat=chat,
             knowledge_store=getattr(controller, "knowledge_store", None),
         )

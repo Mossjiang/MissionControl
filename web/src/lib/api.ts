@@ -37,6 +37,10 @@ export type Scorecard = {
   plan_first_pass: boolean;
   test_pass: boolean;
   cost_usd: number;
+  input_tokens: number;
+  cache_read_input_tokens: number;
+  output_tokens: number;
+  turns: number;
   duration_ms: number;
   knowledge_refs: number;
   zero_external_calls: boolean;
@@ -48,6 +52,10 @@ export type Scorecard = {
       accepted: number;
       rejected: number;
       cost_usd: number;
+      input_tokens: number;
+      cache_read_input_tokens: number;
+      output_tokens: number;
+      turns: number;
       duration_ms: number;
       template: string | null;
       model: string | null;

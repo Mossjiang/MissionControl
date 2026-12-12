@@ -28,6 +28,10 @@ def sample_spans() -> list[dict]:
                 "model": "internal-claude",
                 "internal": True,
                 "cost_usd": 0.01,
+                "input_tokens": 1000,
+                "cache_read_input_tokens": 5000,
+                "output_tokens": 100,
+                "turns": 5,
             },
             "duration_ms": 100,
         },
@@ -40,6 +44,10 @@ def sample_spans() -> list[dict]:
                 "model": "Qwen/Qwen3.8-Flash-Next",
                 "internal": True,
                 "cost_usd": 0.02,
+                "input_tokens": 2000,
+                "cache_read_input_tokens": 6000,
+                "output_tokens": 200,
+                "turns": 10,
             },
             "duration_ms": 200,
         },
@@ -62,6 +70,10 @@ def sample_spans() -> list[dict]:
                 "model": "Qwen/Qwen3.8-Flash-Next",
                 "internal": True,
                 "cost_usd": 0.03,
+                "input_tokens": 2000,
+                "cache_read_input_tokens": 8000,
+                "output_tokens": 300,
+                "turns": 12,
             },
             "duration_ms": 300,
         },
@@ -96,9 +108,17 @@ def test_scorecard_computes_attempts_gates_cost(tmp_path: Path) -> None:
     assert card["plan_first_pass"] is True
     assert card["test_pass"] is True
     assert card["cost_usd"] == 0.07
+    assert card["input_tokens"] == 5000
+    assert card["cache_read_input_tokens"] == 19000
+    assert card["output_tokens"] == 600
+    assert card["turns"] == 27
     assert card["by_stage"]["dev"]["attempts"] == 2
     assert card["by_stage"]["dev"]["template"] == "security"
     assert card["by_stage"]["dev"]["model"] == "Qwen/Qwen3.8-Flash-Next"
+    assert card["by_stage"]["dev"]["input_tokens"] == 4000
+    assert card["by_stage"]["dev"]["cache_read_input_tokens"] == 14000
+    assert card["by_stage"]["dev"]["output_tokens"] == 500
+    assert card["by_stage"]["dev"]["turns"] == 22
 
 
 def test_security_run_has_zero_external_calls(tmp_path: Path) -> None:

@@ -22,7 +22,8 @@ STANDARD_ISSUE = {
 
 
 @pytest.fixture()
-def standard_decision() -> dict:
+def standard_decision(monkeypatch) -> dict:
+    monkeypatch.setenv("ANTHROPIC_MODEL", "test-model")
     templates = load_templates(TEMPLATES)
     policy = load_policy(TEMPLATES / "routing-policy.yaml")
     return resolve(STANDARD_ISSUE, templates, policy)

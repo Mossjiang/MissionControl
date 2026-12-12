@@ -4,13 +4,19 @@ import os
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
 from app.execution.paths import is_windows_path, toolchain_dirs, win_to_wsl, wsl_to_win
 
-CommandStatus = Literal["success", "failed", "timeout", "cancelled"]
+CommandStatus = Literal[
+    "success",
+    "failed",
+    "timeout",
+    "cancelled",
+    "tool_budget_exceeded",
+]
 
 
 @dataclass(frozen=True)
@@ -24,6 +30,15 @@ class CommandResult:
     stderr: str
     duration_ms: int
     log_path: str | None = None
+    turns: int = 0
+    tool_calls: int = 0
+    cap_hit: str | None = None
+    terminal_reason: str | None = None
+    cost_usd: float | None = None
+    input_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    output_tokens: int = 0
+    tool_names: dict[str, int] = field(default_factory=dict)
 
 
 def _pwsh_quote(value: str) -> str:

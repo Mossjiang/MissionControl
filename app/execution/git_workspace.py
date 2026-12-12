@@ -121,6 +121,48 @@ class GitWorkspace:
         )
         return self._git(["rev-parse", "HEAD"], cwd=worktree.path)
 
+    def stage_all(self, worktree: Worktree) -> None:
+        """Stage tracked and untracked changes so a patch includes new files."""
+        self._git(["add", "-A"], cwd=worktree.path)
+
+    def diff_staged(self, worktree: Worktree) -> str:
+        """Diff the index against the worktree's base commit.
+
+        Call :meth:`stage_all` first to include untracked files.
+        """
+        return self._git(
+            ["diff", "--cached", worktree.base_commit, "--"],
+            cwd=worktree.path,
+        )
+
+    def apply_patch(self, worktree: Worktree, patch_text: str) -> None:
+        """Apply a saved attempt diff to a fresh workspace.
+
+        Failure is explicit: the caller records ``patch_apply_failed`` and does
+        not silently fall back to a clean restart.
+        """
+        if not patch_text.strip():
+            raise WorkspaceError("patch is empty")
+        if not patch_text.endswith("\n"):
+            # ``git diff`` output is stripped of its trailing newline when
+            # captured as text; ``git apply`` needs it to parse the last line.
+            patch_text += "\n"
+        command = [self.git_executable or "git", "apply", "--whitespace=nowarn", "-"]
+        completed = subprocess.run(
+            command,
+            cwd=worktree.path,
+            input=patch_text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).strip()
+            raise WorkspaceError(
+                f"git apply failed ({completed.returncode}): {detail[:1000]}"
+            )
+
     def accept(self, worktree: Worktree) -> str:
         status = self.status(worktree)
         if status:

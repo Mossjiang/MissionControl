@@ -32,7 +32,8 @@ def decision() -> dict:
 
 
 @pytest.fixture()
-def standard_decision() -> dict:
+def standard_decision(monkeypatch) -> dict:
+    monkeypatch.setenv("ANTHROPIC_MODEL", "test-model")
     return resolve(
         STANDARD_ISSUE,
         load_templates(TEMPLATES),

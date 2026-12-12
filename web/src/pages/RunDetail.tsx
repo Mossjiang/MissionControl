@@ -265,6 +265,11 @@ export default function RunDetail() {
                 <div>Test: {scorecard.test_pass ? 'pass' : 'not passed'}</div>
                 <div>Knowledge refs: {scorecard.knowledge_refs}</div>
                 <div>Cost: ${scorecard.cost_usd.toFixed(4)}</div>
+                <div>Turns: {scorecard.turns}</div>
+                <div>
+                  Cache read:{' '}
+                  {scorecard.cache_read_input_tokens.toLocaleString()} tokens
+                </div>
                 <div>
                   External calls:{' '}
                   {scorecard.zero_external_calls
@@ -279,6 +284,9 @@ export default function RunDetail() {
                     <th>Attempts</th>
                     <th>Accepted</th>
                     <th>Model</th>
+                    <th>Cost</th>
+                    <th>Turns</th>
+                    <th>Cache read</th>
                     <th>Duration</th>
                   </tr>
                 </thead>
@@ -289,6 +297,9 @@ export default function RunDetail() {
                       <td>{row.attempts}</td>
                       <td>{row.accepted}</td>
                       <td>{row.model ?? '—'}</td>
+                      <td>${row.cost_usd.toFixed(4)}</td>
+                      <td>{row.turns}</td>
+                      <td>{row.cache_read_input_tokens.toLocaleString()}</td>
                       <td>{Math.round(row.duration_ms)} ms</td>
                     </tr>
                   ))}

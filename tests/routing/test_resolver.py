@@ -4,6 +4,7 @@ import pytest
 
 from app.routing.commands import build_claude_command, build_dsh_command
 from app.routing.resolver import (
+    RoutingError,
     SecurityViolation,
     external_entries,
     is_sensitive,
@@ -55,18 +56,32 @@ def test_secure_label_forces_security_template(templates: dict, policy: dict) ->
     assert "label:security" in decision["sensitivity_reasons"]
 
 
-def test_standard_issue_uses_per_stage_models(templates: dict, policy: dict) -> None:
+def test_standard_issue_resolves_models_from_env(
+    templates: dict, policy: dict, monkeypatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_MODEL", "test-model")
+
     decision = resolve(STANDARD_ISSUE, templates, policy)
 
     assert decision["sensitive"] is False
     assert decision["template"] == "standard"
-    assert decision["stages"]["plan"]["model"] == "claude-sonnet"
-    assert decision["stages"]["test"]["model"] == "claude-haiku"
-    assert decision["stages"]["dev"]["model"] == "Qwen/Qwen3.8-Flash-Next"
+    assert decision["stages"]["plan"]["model"] == "test-model"
+    assert decision["stages"]["test"]["model"] == "test-model"
+    assert decision["stages"]["dev"]["model"] == "test-model"
+    assert decision["orchestrator"]["model"] == "test-model"
     assert decision["all_internal"] is False
     scopes = {entry["scope"] for entry in decision["external_entries"]}
     assert {"orchestrator", "plan", "test"} <= scopes
     assert "dev" not in scopes
+
+
+def test_standard_issue_fails_closed_without_model_env(
+    templates: dict, policy: dict, monkeypatch
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
+
+    with pytest.raises(RoutingError, match="ANTHROPIC_MODEL"):
+        resolve(STANDARD_ISSUE, templates, policy)
 
 
 def test_sensitive_override_to_external_template_rejected(
@@ -202,11 +217,58 @@ def test_dsh_command_patch_and_env(templates: dict, policy: dict) -> None:
     assert command["internal"] is True
 
 
-def test_standard_claude_command_has_no_internal_env(templates: dict, policy: dict) -> None:
+def test_standard_claude_command_has_no_internal_env(
+    templates: dict, policy: dict, monkeypatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_MODEL", "test-model")
+
     decision = resolve(STANDARD_ISSUE, templates, policy)
 
     command = build_claude_command(decision, "plan")
 
-    assert command["model"] == "claude-sonnet"
+    assert command["model"] == "test-model"
     assert command["internal"] is False
     assert command["env"] == {}
+
+
+def test_standard_dev_stage_declares_execution_limits(
+    templates: dict, policy: dict, monkeypatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_MODEL", "test-model")
+
+    dev = resolve(STANDARD_ISSUE, templates, policy)["stages"]["dev"]
+
+    assert dev["max_tool_calls"] == 40
+    assert dev["max_turns"] == 60
+    assert dev["max_budget_usd"] == 8
+    assert dev["checkpoint_after_edits"] is True
+
+
+def test_invalid_stage_limit_is_rejected() -> None:
+    template = {
+        "name": "bad",
+        "orchestrator": {
+            "provider": "internal-anthropic",
+            "model": "internal-claude",
+            "internal": True,
+        },
+        "stages": {
+            stage: {
+                "agent": "claude-code",
+                "provider": "internal-anthropic",
+                "model": "internal-claude",
+                "internal": True,
+            }
+            for stage in ("plan", "test")
+        },
+    }
+    template["stages"]["dev"] = {
+        "agent": "claude-code",
+        "provider": "internal-anthropic",
+        "model": "internal-claude",
+        "internal": True,
+        "max_tool_calls": "many",
+    }
+
+    with pytest.raises(RoutingError, match="max_tool_calls"):
+        validate_template(template)

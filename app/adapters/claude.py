@@ -53,8 +53,10 @@ class ClaudeAdapter:
         *,
         prompt: str = "<task>",
         allowed_tools: list[str] | None = None,
+        tools: str | None = None,
         max_budget_usd: float | None = None,
         permission_mode: str | None = None,
+        effort: str | None = None,
         bare: bool = False,
     ) -> AgentInvocation:
         base = build_claude_command(decision, stage, prompt=prompt)
@@ -66,11 +68,17 @@ class ClaudeAdapter:
             "--mcp-config",
             str(rendered.mcp_path),
             "--strict-mcp-config",
+            "--add-dir",
+            str(Path(run_dir).resolve()),
         ]
         if allowed_tools:
             command += ["--allowedTools", ",".join(allowed_tools)]
+        if tools:
+            command += ["--tools", tools]
         if permission_mode:
             command += ["--permission-mode", permission_mode]
+        if effort:
+            command += ["--effort", effort]
         if max_budget_usd is not None:
             command += ["--max-budget-usd", str(max_budget_usd)]
         if bare:

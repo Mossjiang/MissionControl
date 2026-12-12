@@ -32,7 +32,7 @@ async def run_action(
         elif body.action == "reject":
             await context.controller.reject(run_id)
         elif body.action == "retry":
-            await context.controller.retry(run_id)
+            await context.controller.retry(run_id, body.decision)
         else:
             await context.controller.abort(run_id)
     except InvalidAction as exc:

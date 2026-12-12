@@ -37,7 +37,7 @@ class JiraRunController:
     ) -> None:
         self.registry = registry
         self.projects_path = Path(projects_path)
-        self.runs_root = Path(runs_root)
+        self.runs_root = Path(runs_root).expanduser().resolve()
         self.event_store = event_store
         self.jira_factory = jira_factory
         self.templates_dir = Path(templates_dir)
@@ -228,8 +228,9 @@ class JiraRunController:
     async def reject(self, run_id: str) -> None:
         await self._schedule_resume(run_id, {"approved": False}, "reject")
 
-    async def retry(self, run_id: str) -> None:
-        await self._schedule_resume(run_id, {"action": "retry"}, "retry")
+    async def retry(self, run_id: str, decision: dict | None = None) -> None:
+        value = {"action": "retry", **(decision or {})}
+        await self._schedule_resume(run_id, value, "retry")
 
     async def abort(self, run_id: str) -> None:
         await self._schedule_resume(run_id, {"action": "abort"}, "abort")

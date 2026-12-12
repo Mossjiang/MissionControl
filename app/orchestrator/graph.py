@@ -71,7 +71,11 @@ def _after_retry(state: State) -> str:
     action = decision.get("action") if isinstance(decision, dict) else None
     if action != "retry":
         return "blocked"
-    stage = (state.get("pending_retry") or {}).get("stage")
+    pending = state.get("pending_retry") or {}
+    stage = pending.get("stage")
+    mode = decision.get("mode") or pending.get("default_mode")
+    if stage == "test" and mode == "fix-in-dev":
+        return "dev"
     return stage if stage in ("plan", "dev", "test") else "blocked"
 
 
@@ -99,6 +103,12 @@ def _gate_retry(state: State) -> dict[str, Any]:
             "stage": pending.get("stage"),
             "reason": pending.get("reason"),
             "attempt_id": pending.get("attempt_id"),
+            "diff_summary": pending.get("diff_summary"),
+            "failure_summary": pending.get("failure_summary"),
+            "failed_checks": pending.get("failed_checks") or [],
+            "report_ref": pending.get("report_ref"),
+            "retry_modes": pending.get("retry_modes") or ["restart-clean"],
+            "default_mode": pending.get("default_mode") or "restart-clean",
             "options": ["retry", "abort"],
         }
     )

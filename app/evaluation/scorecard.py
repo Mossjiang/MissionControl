@@ -30,6 +30,13 @@ def _as_float(value: Any) -> float:
         return 0.0
 
 
+def _as_int(value: Any) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return 0
+
+
 def compute_scorecard(path: str | Path) -> dict[str, Any]:
     spans = load_spans(path)
     attempts = [item for item in spans if item.get("name") in ("attempt", "agent.session")]
@@ -42,6 +49,10 @@ def compute_scorecard(path: str | Path) -> dict[str, Any]:
             "accepted": 0,
             "rejected": 0,
             "cost_usd": 0.0,
+            "input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 0,
+            "turns": 0,
             "duration_ms": 0.0,
             "template": None,
             "model": None,
@@ -57,6 +68,12 @@ def compute_scorecard(path: str | Path) -> dict[str, Any]:
         else:
             bucket["rejected"] += 1
         bucket["cost_usd"] += _as_float(attributes.get("cost_usd"))
+        bucket["input_tokens"] += _as_int(attributes.get("input_tokens"))
+        bucket["cache_read_input_tokens"] += _as_int(
+            attributes.get("cache_read_input_tokens")
+        )
+        bucket["output_tokens"] += _as_int(attributes.get("output_tokens"))
+        bucket["turns"] += _as_int(attributes.get("turns"))
         bucket["duration_ms"] += _as_float(item.get("duration_ms"))
         if attributes.get("template"):
             bucket["template"] = attributes["template"]
@@ -120,6 +137,21 @@ def compute_scorecard(path: str | Path) -> dict[str, Any]:
         "cost_usd": round(
             sum(_as_float((item.get("attributes") or {}).get("cost_usd")) for item in attempts),
             6,
+        ),
+        "input_tokens": sum(
+            _as_int((item.get("attributes") or {}).get("input_tokens"))
+            for item in attempts
+        ),
+        "cache_read_input_tokens": sum(
+            _as_int((item.get("attributes") or {}).get("cache_read_input_tokens"))
+            for item in attempts
+        ),
+        "output_tokens": sum(
+            _as_int((item.get("attributes") or {}).get("output_tokens"))
+            for item in attempts
+        ),
+        "turns": sum(
+            _as_int((item.get("attributes") or {}).get("turns")) for item in attempts
         ),
         "duration_ms": round(
             sum(_as_float(item.get("duration_ms")) for item in attempts), 1

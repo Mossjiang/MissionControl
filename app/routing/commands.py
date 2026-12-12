@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from app.routing.resolver import RoutingError, STAGES
+from app.routing.resolver import RoutingError, STAGES, resolve_model_ref
 
 
 def _entry(decision: dict[str, Any], stage: str) -> dict[str, Any]:
@@ -22,6 +22,7 @@ def build_claude_command(
         raise RoutingError(
             f"{stage} is assigned to {entry.get('agent')}, not claude-code"
         )
+    model = resolve_model_ref(entry["model"], source=f"{stage}.model")
     env: dict[str, str] = {}
     if entry.get("provider") == "internal-anthropic":
         env["ANTHROPIC_BASE_URL"] = os.environ.get(
@@ -30,14 +31,14 @@ def build_claude_command(
     return {
         "agent": "claude-code",
         "stage": stage,
-        "model": entry["model"],
+        "model": model,
         "internal": entry["internal"],
         "command": [
             "claude",
             "-p",
             prompt,
             "--model",
-            entry["model"],
+            model,
             "--output-format",
             "stream-json",
             "--verbose",
@@ -57,7 +58,7 @@ def build_dsh_command(decision: dict[str, Any], stage: str) -> dict[str, Any]:
     return {
         "agent": "dsh",
         "stage": stage,
-        "model": entry["model"],
+        "model": resolve_model_ref(entry["model"], source=f"{stage}.model"),
         "internal": entry["internal"],
         "args": [
             "--profile",

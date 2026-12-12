@@ -24,6 +24,7 @@ from app.execution.git_workspace import Worktree, WorkspaceError
 from app.execution.manifest import ArtifactManifest
 from app.execution.paths import wsl_to_win
 from app.knowledge.store import KnowledgeStore
+from app.orchestrator.dev_brief import render_dev_brief
 from app.orchestrator.graph import GraphDeps, State, build_graph
 from app.orchestrator.nodes import make_ingest_node, make_jira_sync_node
 from app.routing.resolver import SecurityViolation, load_policy, load_templates, resolve
@@ -31,7 +32,34 @@ from app.test_runner.planner import plan as plan_tests
 from app.test_runner.runner import TestRunner
 
 WINDOWS_GIT = "/mnt/e/software/Git/cmd/git.exe"
-PROMPT_VERSION = "2026-12-07.1"
+PROMPT_VERSION = "2026-12-11.4"
+
+# Hard tool policy for dev. Prompt text alone did not stop repository-wide
+# discovery or compiler probing in the pilot.  Claude Code permission deny
+# rules are enforced before a tool call runs; keep them in sync with the dev
+# prompt contract.
+DEV_TOOL_DENY = (
+    "Bash(find /:*)",
+    "Bash(grep -rn:*)",
+    "Bash(grep -r:*)",
+    "Bash(grep -R:*)",
+    "Bash(dotnet csc:*)",
+    "Bash(dotnet:*)",
+    "Bash(msbuild:*)",
+    "Bash(mono:*)",
+    "Bash(mcs:*)",
+    "Bash(csc:*)",
+    "Read(./**/*.min.js)",
+    "Read(./**/*.min.css)",
+    "Read(./**/vendor/**)",
+    "Read(./**/packages/**)",
+    "Read(./**/bin/**)",
+    "Read(./**/obj/**)",
+    "Read(./**/*.designer.cs)",
+    "Read(./**/*.Designer.cs)",
+)
+
+DEFAULT_STAGE_EFFORT = {"plan": "medium", "dev": "medium"}
 
 
 @dataclass(frozen=True)
@@ -48,6 +76,26 @@ def _git_head(repo: Path) -> str:
         check=True,
     )
     return result.stdout.strip()
+
+
+def _test_failure_summary(report, failed_checks: list[dict[str, Any]]) -> str:
+    """Build a bounded test-failure summary for the retry gate and dev prompt."""
+    lines = [f"Test failure: {report.reason}"]
+    for check in failed_checks[:10]:
+        label = ":".join(
+            str(check.get(key) or "")
+            for key in ("component", "phase", "name")
+        )
+        detail = check.get("detail") or check.get("failure_class") or "failed"
+        lines.append(f"- {label}: {detail}")
+    try:
+        report_text = report.to_markdown()
+    except Exception:
+        report_text = ""
+    excerpt = report_text[:1500].strip()
+    if excerpt:
+        lines += ["", "Test report excerpt:", excerpt]
+    return "\n".join(lines)[:4000]
 
 
 class OrchestratorRuntime:
@@ -142,6 +190,12 @@ class OrchestratorRuntime:
                     "stage": stage,
                     "reason": value.get("reason"),
                     "attempt_id": value.get("attempt_id"),
+                    "diff_summary": value.get("diff_summary"),
+                    "failure_summary": value.get("failure_summary"),
+                    "failed_checks": value.get("failed_checks") or [],
+                    "report_ref": value.get("report_ref"),
+                    "retry_modes": value.get("retry_modes") or [],
+                    "default_mode": value.get("default_mode"),
                     "options": value.get("options") or [],
                 },
                 stage=stage,
@@ -225,7 +279,16 @@ class OrchestratorRuntime:
         description = ticket.get("description") or fields.get("description") or ""
         return f"{summary}\n\n{description}".strip()
 
-    def _prompt(self, state: State, stage: str, artifact_dir: Path, *, windows: bool) -> str:
+    def _prompt(
+        self,
+        state: State,
+        stage: str,
+        artifact_dir: Path,
+        *,
+        windows: bool,
+        continued_from_patch: bool = False,
+        rework_from_test: bool = False,
+    ) -> str:
         artifact = wsl_to_win(str(artifact_dir)) if windows else str(artifact_dir)
         separator = "\\" if windows else "/"
         hint = state["ticket"].get("plan_hint") or ""
@@ -254,18 +317,114 @@ class OrchestratorRuntime:
             return (
                 header
                 + "Inspect the repository and produce a concrete implementation plan.\n"
+                + "The workspace is an already-prepared clean snapshot. Do not run "
+                + "git status or scan the whole repository; use targeted Read/Grep/Glob "
+                + "calls in the likely component directories.\n"
+                + "Keep exploration bounded: use at most 15 tool calls. As soon as "
+                + "you can name the files to change and the approach, stop searching "
+                + "and write the plan; plan.md is the required artifact. If you reach "
+                + "the limit, write plan.md with the evidence you already have.\n"
+                + "Structure plan.md with these sections:\n"
+                + "## Objective and scope\n"
+                + "## Files to change\n"
+                + "## Required changes\n"
+                + "## Constraints\n"
+                + "## Build and acceptance\n"
+                + "Put every build command, test command, and acceptance case under "
+                + "'Build and acceptance'; the dev stage never sees that section.\n"
                 + f"Write the plan to {artifact}{separator}plan.md.\n"
                 + "If you can, also write a manifest.json with "
                 + '{"stage":"plan","result_commit":null,"artifacts":{"plan.md":"plan.md"}}.\n'
                 + "Do not modify product code in this stage."
             )
-        plan = (state.get("plan") or {}).get("content") or "(no plan content)"
+        plan = (state.get("plan") or {}).get("content") or ""
+        brief = render_dev_brief(plan)
+        brief_text = brief.text or "(the approved plan has no implementation sections)"
+        dev_entry = ((state.get("routing") or {}).get("stages") or {}).get("dev", {})
+        max_tool_calls = dev_entry.get("max_tool_calls")
+        budget_line = (
+            f"- Hard limit: at most {max_tool_calls} tool calls. The harness "
+            "stops the attempt when the limit is reached, so do not spend calls "
+            "on broad discovery.\n"
+            if isinstance(max_tool_calls, int) and not isinstance(max_tool_calls, bool)
+            else ""
+        )
+        checkpoint_line = (
+            "- Hard checkpoint: immediately after your last edit, run "
+            '`git add -A && git commit --no-verify -m "<summary>"` and write '
+            "manifest.json. Do not inspect, build, or verify anything before "
+            "that commit and manifest exist. If you approach the tool-call "
+            "limit, commit what you have and write the manifest instead of "
+            "continuing to explore.\n"
+            if dev_entry.get("checkpoint_after_edits", True)
+            else ""
+        )
+        retry_note = ""
+        if continued_from_patch:
+            previous = ((state.get("pending_retry") or {}).get("reason") or "")[:500]
+            retry_note = (
+                "\n\nRetry context: the diff from the previous failed attempt is "
+                "already applied in this workspace. Do not rediscover the "
+                "repository or recreate those edits. Review the applied changes, "
+                "finish what is missing, then commit and write manifest.json."
+            )
+            if previous:
+                retry_note += f"\nPrevious failure: {previous}"
+        rework_note = ""
+        if rework_from_test:
+            test = state.get("test") or {}
+            reason = (test.get("reason") or "")[:500]
+            failed = test.get("failed_checks") or []
+            check_lines: list[str] = []
+            for check in failed[:10]:
+                label = ":".join(
+                    str(check.get(key) or "")
+                    for key in ("component", "phase", "name")
+                )
+                detail = (
+                    check.get("detail")
+                    or check.get("failure_class")
+                    or "failed"
+                )
+                check_lines.append(f"- {label}: {detail}")
+            rework_note = (
+                "\n\nRetry context: the test stage failed on the current dev "
+                "commit. Fix only the product-code problem reported below, then "
+                "commit and write manifest.json. Do not re-run the tests; the "
+                "test stage owns verification."
+            )
+            if reason:
+                rework_note += f"\nTest failure: {reason}"
+            if check_lines:
+                rework_note += "\nFailed checks:\n" + "\n".join(check_lines)
+            report_text = (test.get("report") or "")[:1500].strip()
+            if report_text:
+                rework_note += "\nTest report excerpt:\n" + report_text
         return (
             header
-            + "Implement the approved plan in the current workspace. Commit your changes.\n\n"
-            + "Plan:\n"
-            + plan
-            + "\n\nRules:\n"
+            + "Implement only the approved file changes in the current workspace.\n\n"
+            + "Dev brief (implementation sections from the approved plan):\n"
+            + brief_text
+            + retry_note
+            + rework_note
+            + "\n\nDev contract:\n"
+            + "- Edit only the product files and changes required by the dev brief.\n"
+            + "- Do not build or test. The test stage owns build and verification.\n"
+            + "- Do not run repository-wide searches (`find /`, recursive grep "
+            "from the repository root) or compiler discovery (`dotnet csc`, "
+            "`mono`, `mcs`).\n"
+            + "- Do not read minified JS, vendor or package directories, bin/obj "
+            "output, or designer-generated files.\n"
+            + "- The dev brief's 'Files to change' list is authoritative; do not "
+            "rediscover the repository or re-read unrelated files.\n"
+            + budget_line
+            + checkpoint_line
+            + "- Dev is complete only after:\n"
+            + "  1. all required files are edited;\n"
+            + "  2. git commit succeeds;\n"
+            + "  3. manifest.json is written with result_commit.\n"
+            + "  Then stop.\n\n"
+            + "Rules:\n"
             + "- Do not leave uncommitted changes.\n"
             + f"- Write a short diff summary to {artifact}{separator}diff_summary.md.\n"
             + "- Write manifest.json with the result commit: "
@@ -273,8 +432,55 @@ class OrchestratorRuntime:
             + "- Do not push, merge, or modify files outside this workspace."
         )
 
+    def _claude_settings(self, stage: str) -> dict[str, Any]:
+        """Return Claude Code settings enforced before tool execution."""
+        if stage == "dev":
+            return {"permissions": {"deny": list(DEV_TOOL_DENY)}}
+        return {}
+
+    def _claude_git_env(self, artifact_dir: Path, repo_path: Path) -> dict[str, str]:
+        """Route Claude's internal read-only git probes to Windows Git.
+
+        Claude Code runs ``git status`` during startup. WSL Git on ``/mnt/*``
+        can take minutes on these Windows worktrees, blocking the whole plan
+        before the model is called. Windows Git against the same checkout
+        completes in milliseconds, and the plan stage has no Bash tool, so
+        this shim only affects Claude's own probes.
+        """
+        if not str(repo_path).startswith("/mnt/") or not Path(WINDOWS_GIT).exists():
+            return {}
+        shim_dir = artifact_dir / ".bin"
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        shim = shim_dir / "git"
+        shim.write_text(
+            "#!/usr/bin/env bash\n"
+            "args=()\n"
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            "    /mnt/?/*)\n"
+            '      drive="${arg:5:1}"; rest="${arg:7}"\n'
+            '      args+=("${drive^^}:/${rest}")\n'
+            "      ;;\n"
+            "    *)\n"
+            '      args+=("$arg")\n'
+            "      ;;\n"
+            "  esac\n"
+            "done\n"
+            f'exec "{WINDOWS_GIT}" "${{args[@]}}"\n',
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+        existing = os.environ.get("PATH", "")
+        return {"PATH": f"{shim_dir}:{existing}" if existing else str(shim_dir)}
+
     def _agent_spec(
-        self, state: State, stage: str, artifact_dir: Path
+        self,
+        state: State,
+        stage: str,
+        artifact_dir: Path,
+        *,
+        continued_from_patch: bool = False,
+        rework_from_test: bool = False,
     ) -> tuple[AgentRunSpec, str]:
         decision = state["routing"]
         entry = decision["stages"][stage]
@@ -287,28 +493,67 @@ class OrchestratorRuntime:
                     "security run requires INTERNAL_ANTHROPIC_BASE_URL; "
                     "refusing to use the default Claude endpoint"
                 )
-            adapter = ClaudeAdapter(settings={}, mcp_servers={})
-            prompt = self._prompt(state, stage, artifact_dir, windows=False)
+            adapter = ClaudeAdapter(
+                settings=self._claude_settings(stage), mcp_servers={}
+            )
+            prompt = self._prompt(
+                state,
+                stage,
+                artifact_dir,
+                windows=False,
+                continued_from_patch=continued_from_patch,
+                rework_from_test=rework_from_test,
+            )
+            allowed_tools = (
+                ["Read", "Grep", "Glob", "Write"]
+                if stage == "plan"
+                else ["Read", "Grep", "Glob", "Bash", "Edit", "Write"]
+            )
+            max_budget = entry.get("max_budget_usd")
+            if not isinstance(max_budget, (int, float)) or isinstance(
+                max_budget, bool
+            ):
+                max_budget = 5.0 if stage == "plan" else 8.0
+            effort = entry.get("effort") or DEFAULT_STAGE_EFFORT.get(stage)
             invocation = adapter.build_invocation(
                 decision,
                 stage,
                 artifact_dir,
                 prompt=prompt,
-                allowed_tools=["Read", "Grep", "Glob", "Bash", "Edit", "Write"],
+                allowed_tools=allowed_tools,
+                tools=(
+                    "Read,Grep,Glob,Write,Skill" if stage == "plan" else None
+                ),
                 permission_mode="acceptEdits",
-                max_budget_usd=2.0,
+                effort=effort,
+                max_budget_usd=max_budget,
             )
+            env = dict(invocation.env)
+            shim_env = self._claude_git_env(
+                artifact_dir, self.repo_paths[state["project_id"]]
+            )
+            env.update(shim_env)
             return (
                 AgentRunSpec(
                     command=invocation.command,
-                    env=invocation.env,
+                    env=env,
                     runtime="wsl",
+                    max_turns=entry.get("max_turns"),
+                    max_tool_calls=entry.get("max_tool_calls"),
+                    windows_git_shim=bool(shim_env),
                 ),
                 prompt,
             )
         if agent == "dsh":
             adapter = DshAdapter()
-            prompt = self._prompt(state, stage, artifact_dir, windows=True)
+            prompt = self._prompt(
+                state,
+                stage,
+                artifact_dir,
+                windows=True,
+                continued_from_patch=continued_from_patch,
+                rework_from_test=rework_from_test,
+            )
             invocation = adapter.build_invocation(
                 decision,
                 stage,
@@ -325,6 +570,8 @@ class OrchestratorRuntime:
                     stdin=invocation.stdin,
                     env_from_dsh=invocation.env_from_dsh,
                     runtime="windows-dsh",
+                    max_turns=entry.get("max_turns"),
+                    max_tool_calls=entry.get("max_tool_calls"),
                 ),
                 prompt,
             )
@@ -368,18 +615,32 @@ class OrchestratorRuntime:
         stage: str,
         base_commit: str,
         required: list[str],
+        *,
+        initial_patch: str | None = None,
+        rework_from_test: bool = False,
     ) -> dict[str, Any]:
         attempt_id = f"{stage}-{uuid.uuid4().hex[:8]}"
         artifact_dir = Path(state["run_dir"]) / "artifacts" / attempt_id
         artifact_dir.mkdir(parents=True, exist_ok=True)
-        agent_spec, prompt = self._agent_spec(state, stage, artifact_dir)
+        agent_spec, prompt = self._agent_spec(
+            state,
+            stage,
+            artifact_dir,
+            continued_from_patch=initial_patch is not None,
+            rework_from_test=rework_from_test,
+        )
         prompt_meta = self._record_prompt(
             state, stage, attempt_id, artifact_dir, prompt
         )
         self._emit(
             state,
             "attempt_started",
-            {"stage": stage, "attempt_id": attempt_id, "base_commit": base_commit},
+            {
+                "stage": stage,
+                "attempt_id": attempt_id,
+                "base_commit": base_commit,
+                "windows_git_shim": agent_spec.windows_git_shim,
+            },
             stage=stage,
             attempt_id=attempt_id,
         )
@@ -392,6 +653,7 @@ class OrchestratorRuntime:
             agent=agent_spec,
             artifact_dir=artifact_dir,
             required_artifacts=required,
+            initial_patch=initial_patch,
         )
         decision = state["routing"]
         entry = (decision.get("stages") or {}).get(stage, {})
@@ -417,7 +679,16 @@ class OrchestratorRuntime:
                     current,
                     accepted=result.accepted,
                     result_commit=result.result_commit,
-                    cost_usd=0.0,
+                    cost_usd=(
+                        result.cost_usd if result.cost_usd is not None else 0.0
+                    ),
+                    turns=result.turns,
+                    tool_calls=result.tool_calls,
+                    input_tokens=result.input_tokens,
+                    cache_read_input_tokens=result.cache_read_input_tokens,
+                    output_tokens=result.output_tokens,
+                    agent_duration_ms=result.duration_ms,
+                    failure_class=result.failure_class,
                 )
         payload: dict[str, Any] = {
             "attempt_id": attempt_id,
@@ -432,7 +703,22 @@ class OrchestratorRuntime:
             "prompt_sha256": prompt_meta["prompt_sha256"],
             "prompt_chars": prompt_meta["prompt_chars"],
             "prompt_version": prompt_meta["prompt_version"],
+            "turns": result.turns,
+            "tool_calls": result.tool_calls,
+            "cost_usd": result.cost_usd,
+            "input_tokens": result.input_tokens,
+            "cache_read_input_tokens": result.cache_read_input_tokens,
+            "output_tokens": result.output_tokens,
+            "duration_ms": result.duration_ms,
+            "terminal_reason": result.terminal_reason,
+            "failure_class": result.failure_class,
+            "windows_git_shim": agent_spec.windows_git_shim,
         }
+        if result.failure_artifacts:
+            payload["failure_artifacts"] = list(result.failure_artifacts)
+            payload["failed_patch_ref"] = (
+                f"artifacts/{attempt_id}/failed.patch"
+            )
         if stage == "plan":
             plan_path = artifact_dir / "plan.md"
             if plan_path.exists():
@@ -457,10 +743,57 @@ class OrchestratorRuntime:
                 "prompt_sha256": payload["prompt_sha256"],
                 "prompt_chars": payload["prompt_chars"],
                 "prompt_version": payload["prompt_version"],
+                "turns": result.turns,
+                "tool_calls": result.tool_calls,
+                "cost_usd": result.cost_usd,
+                "input_tokens": result.input_tokens,
+                "cache_read_input_tokens": result.cache_read_input_tokens,
+                "output_tokens": result.output_tokens,
+                "duration_ms": result.duration_ms,
+                "terminal_reason": result.terminal_reason,
+                "failure_class": result.failure_class,
+                "windows_git_shim": agent_spec.windows_git_shim,
+                "failed_patch_ref": payload.get("failed_patch_ref"),
             },
             stage=stage,
             attempt_id=attempt_id,
         )
+        if result.failure_class == "dev_tool_budget_exceeded":
+            self._emit(
+                state,
+                "dev_tool_budget_exceeded",
+                {
+                    "attempt_id": attempt_id,
+                    "cap_hit": result.cap_hit,
+                    "tool_calls": result.tool_calls,
+                    "turns": result.turns,
+                    "cost_usd": result.cost_usd,
+                    "input_tokens": result.input_tokens,
+                    "cache_read_input_tokens": result.cache_read_input_tokens,
+                    "output_tokens": result.output_tokens,
+                    "failed_patch_ref": payload.get("failed_patch_ref"),
+                },
+                stage=stage,
+                attempt_id=attempt_id,
+            )
+        elif result.failure_class == "dev_budget_exhausted":
+            self._emit(
+                state,
+                "dev_budget_exhausted",
+                {
+                    "attempt_id": attempt_id,
+                    "terminal_reason": result.terminal_reason,
+                    "cost_usd": result.cost_usd,
+                    "tool_calls": result.tool_calls,
+                    "turns": result.turns,
+                    "input_tokens": result.input_tokens,
+                    "cache_read_input_tokens": result.cache_read_input_tokens,
+                    "output_tokens": result.output_tokens,
+                    "failed_patch_ref": payload.get("failed_patch_ref"),
+                },
+                stage=stage,
+                attempt_id=attempt_id,
+            )
         if not result.accepted:
             payload["pending_retry"] = {
                 "stage": stage,
@@ -527,6 +860,7 @@ class OrchestratorRuntime:
                     "content": content,
                 },
                 "knowledge": knowledge,
+                "retry_decision": {},
             }
         payload = self._run_attempt(
             state,
@@ -534,7 +868,11 @@ class OrchestratorRuntime:
             state["last_accepted_commit"],
             ["plan.md"],
         )
-        update: dict[str, Any] = {"plan": payload, "knowledge": knowledge}
+        update: dict[str, Any] = {
+            "plan": payload,
+            "knowledge": knowledge,
+            "retry_decision": {},
+        }
         if not payload["accepted"]:
             update["pending_retry"] = {
                 "stage": "plan",
@@ -576,6 +914,7 @@ class OrchestratorRuntime:
                         "attempt_id": attempt_id,
                         "reason": reason,
                     },
+                    "retry_decision": {},
                 }
             diff = workspace.diff(worktree)
             summary = "# Diff summary\n\n```diff\n" + diff[:8000] + "\n```\n"
@@ -614,23 +953,108 @@ class OrchestratorRuntime:
                 },
                 "last_accepted_commit": commit,
                 "pending_retry": {},
+                "retry_decision": {},
             }
+
+        pending = state.get("pending_retry") or {}
+        rework_from_test = pending.get("stage") == "test"
+        initial_patch: str | None = None
+        if not rework_from_test:
+            retry = state.get("retry_decision") or {}
+            retry_mode = retry.get("mode") if isinstance(retry, dict) else None
+            if retry_mode is None:
+                retry_mode = pending.get("default_mode") or "restart-clean"
+            if retry_mode not in ("continue-from-patch", "restart-clean"):
+                raise ValueError(f"unknown retry mode: {retry_mode}")
+            if retry_mode == "continue-from-patch":
+                patch_ref = pending.get("failed_patch_ref")
+                patch_path = (
+                    Path(state["run_dir"]) / patch_ref if patch_ref else None
+                )
+                if patch_path is None or not patch_path.exists():
+                    reason = (
+                        "patch_apply_failed: failed.patch is missing for the "
+                        "continue-from-patch retry"
+                    )
+                    return {
+                        "dev": {
+                            "attempt_id": pending.get("attempt_id"),
+                            "accepted": False,
+                            "reason": reason,
+                            "base_commit": state["last_accepted_commit"],
+                            "result_commit": state["last_accepted_commit"],
+                            "artifact_dir": None,
+                            "worktree": None,
+                        },
+                        "pending_retry": {
+                            "stage": "dev",
+                            "attempt_id": pending.get("attempt_id"),
+                            "reason": reason,
+                            "retry_modes": ["restart-clean"],
+                            "default_mode": "restart-clean",
+                        },
+                        "retry_decision": {},
+                    }
+                initial_patch = patch_path.read_text(encoding="utf-8")
+
         payload = self._run_attempt(
             state,
             "dev",
             state["last_accepted_commit"],
             ["diff_summary.md"],
+            initial_patch=initial_patch,
+            rework_from_test=rework_from_test,
         )
-        update: dict[str, Any] = {"dev": payload}
+        update: dict[str, Any] = {"dev": payload, "retry_decision": {}}
         if payload["accepted"]:
             update["last_accepted_commit"] = payload["result_commit"]
             update["pending_retry"] = {}
         else:
-            update["pending_retry"] = {
+            pending_retry: dict[str, Any] = {
                 "stage": "dev",
                 "attempt_id": payload["attempt_id"],
                 "reason": payload["reason"],
             }
+            patch_ref = payload.get("failed_patch_ref")
+            patch_path = (
+                Path(payload["artifact_dir"]) / "failed.patch"
+                if patch_ref
+                else None
+            )
+            has_patch = bool(
+                patch_path
+                and patch_path.exists()
+                and patch_path.stat().st_size > 0
+            )
+            if has_patch:
+                failure_class = payload.get("failure_class")
+                if failure_class == "patch_apply_failed":
+                    # Re-applying the same invalid patch cannot succeed.
+                    retry_modes = ["restart-clean"]
+                    default_mode = "restart-clean"
+                else:
+                    retry_modes = ["continue-from-patch", "restart-clean"]
+                    default_mode = (
+                        "continue-from-patch"
+                        if failure_class
+                        in ("dev_tool_budget_exceeded", "dev_budget_exhausted")
+                        else "restart-clean"
+                    )
+                pending_retry.update(
+                    {
+                        "failed_patch_ref": patch_ref,
+                        "retry_modes": retry_modes,
+                        "default_mode": default_mode,
+                    }
+                )
+                diff_path = (
+                    Path(payload["artifact_dir"]) / "failed_diff.md"
+                )
+                if diff_path.exists():
+                    pending_retry["diff_summary"] = diff_path.read_text(
+                        encoding="utf-8"
+                    )[:4000]
+            update["pending_retry"] = pending_retry
         return update
 
     def _changed_files(self, project_id: str, base: str, result: str) -> list[str]:
@@ -708,6 +1132,30 @@ class OrchestratorRuntime:
                 stage="test",
                 attempt_id=attempt_id,
             )
+        failed_checks = [
+            {
+                "component": check.component,
+                "phase": check.phase,
+                "name": check.name,
+                "detail": check.detail,
+                "failure_class": check.failure_class,
+                "log_path": check.log_path,
+            }
+            for check in report.checks
+            if check.status == "failed"
+        ]
+        failure_class = next(
+            (
+                check["failure_class"]
+                for check in failed_checks
+                if check["failure_class"]
+            ),
+            None,
+        )
+        report_ref = f"artifacts/{attempt_id}/test_report.md"
+        failure_summary = (
+            None if report.passed else _test_failure_summary(report, failed_checks)
+        )
         self._emit(
             state,
             "test_finished",
@@ -717,6 +1165,12 @@ class OrchestratorRuntime:
                 "reason": report.reason,
                 "report": report.to_markdown(),
                 "screenshots": screenshots,
+                "failed_checks": failed_checks,
+                "failure_class": failure_class,
+                "report_ref": report_ref,
+                "failure_summary": failure_summary,
+                "retry_modes": [] if report.passed else ["fix-in-dev", "retry"],
+                "default_mode": None if report.passed else "fix-in-dev",
             },
             stage="test",
             attempt_id=attempt_id,
@@ -726,8 +1180,11 @@ class OrchestratorRuntime:
             "accepted": report.passed,
             "reason": report.reason,
             "report": report.to_markdown(),
+            "report_ref": report_ref,
             "worktree": str(worktree.path),
             "screenshots": screenshots,
+            "failed_checks": failed_checks,
+            "failure_class": failure_class,
         }
         update: dict[str, Any] = {"test": payload}
         if not report.passed:
@@ -735,6 +1192,15 @@ class OrchestratorRuntime:
                 "stage": "test",
                 "attempt_id": attempt_id,
                 "reason": report.reason,
+                "report_ref": report_ref,
+                "failed_checks": failed_checks,
+                "failure_class": failure_class,
+                "failure_summary": failure_summary,
+                # Re-running the same checks rarely fixes a code failure; send
+                # the failure evidence back to dev by default.  "retry" is
+                # still available for environment/flaky failures.
+                "retry_modes": ["fix-in-dev", "retry"],
+                "default_mode": "fix-in-dev",
             }
         return update
 
@@ -827,7 +1293,7 @@ class OrchestratorRuntime:
         initial: dict[str, Any] = {
             "run_id": run_id,
             "ticket": ticket,
-            "run_dir": str(run_dir),
+            "run_dir": str(Path(run_dir).expanduser().resolve()),
         }
         if plan_override is not None:
             initial["plan_override"] = str(plan_override)

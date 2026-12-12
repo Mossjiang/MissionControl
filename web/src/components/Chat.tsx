@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import { useRunEvents } from '../hooks/useRunEvents';
 import { postRunAction, sendMessage, type RunEvent } from '../lib/api';
@@ -8,6 +8,12 @@ import { Button } from './ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card';
 
 const HIDDEN_FROM_EVENT_LOG = new Set(['user_message', 'assistant_message']);
+const RETRY_MODE_LABELS: Record<string, string> = {
+  'continue-from-patch': '继续应用上次 diff',
+  'restart-clean': '从基线重来',
+  'fix-in-dev': '回到 dev 修复',
+  retry: '重新跑测试',
+};
 const LABELS: Record<string, string> = {
   project_resolved: '项目定位',
   routing_resolved: '模型路由',
@@ -52,6 +58,7 @@ export function Chat({
   const [acting, setActing] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [dismissedGate, setDismissedGate] = useState<number | null>(null);
+  const [retryMode, setRetryMode] = useState<string>('restart-clean');
 
   const messages = events.filter(
     (event) =>
@@ -91,15 +98,37 @@ export function Chat({
   const retryGate = activeGate?.payload.gate === 'retry' || retryFallback;
   const sessionFailed = latestEvent(events, 'session_failed');
   const actionFailed = latestEvent(events, 'action_failed');
+  const retryPayload = activeGate?.payload ?? failedEvent?.payload ?? {};
+  const retryModes = Array.isArray(retryPayload.retry_modes)
+    ? retryPayload.retry_modes.map(String)
+    : [];
+  const defaultRetryMode =
+    typeof retryPayload.default_mode === 'string'
+      ? retryPayload.default_mode
+      : 'restart-clean';
+  const retrySummary =
+    typeof retryPayload.diff_summary === 'string' && retryPayload.diff_summary
+      ? retryPayload.diff_summary
+      : typeof retryPayload.failure_summary === 'string' &&
+          retryPayload.failure_summary
+        ? retryPayload.failure_summary
+        : '';
 
-  async function act(action: 'approve' | 'reject' | 'retry' | 'abort') {
+  useEffect(() => {
+    setRetryMode(defaultRetryMode);
+  }, [defaultRetryMode]);
+
+  async function act(
+    action: 'approve' | 'reject' | 'retry' | 'abort',
+    decision?: Record<string, unknown>,
+  ) {
     setActing(action);
     setActionError(null);
     try {
       await postRunAction(
         runId,
         action,
-        action === 'approve' ? { approved: true } : undefined,
+        decision ?? (action === 'approve' ? { approved: true } : undefined),
       );
       if (activeGate) setDismissedGate(activeGate.seq);
     } catch (err) {
@@ -265,10 +294,30 @@ export function Chat({
                     '阶段失败，等待重试或终止。',
                 )}
               </p>
+              {retrySummary ? (
+                <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-white/70 p-3 text-xs leading-5">
+                  {retrySummary.slice(0, 3000)}
+                </pre>
+              ) : null}
+              {retryModes.length > 1 ? (
+                <div className="mt-2 flex flex-wrap gap-3 text-xs">
+                  {retryModes.map((mode) => (
+                    <label key={mode} className="flex items-center gap-1">
+                      <input
+                        type="radio"
+                        name={`retry-mode-${runId}`}
+                        checked={retryMode === mode}
+                        onChange={() => setRetryMode(mode)}
+                      />
+                      {RETRY_MODE_LABELS[mode] ?? mode}
+                    </label>
+                  ))}
+                </div>
+              ) : null}
               <div className="mt-2 flex flex-wrap gap-2">
                 <Button
                   size="sm"
-                  onClick={() => void act('retry')}
+                  onClick={() => void act('retry', { mode: retryMode })}
                   disabled={acting !== null}
                 >
                   Retry

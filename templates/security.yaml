@@ -19,6 +19,9 @@ stages:
     provider: automodel
     model: Qwen/Qwen3.8-Flash-Next
     internal: true
+    max_turns: 60
+    max_tool_calls: 40
+    checkpoint_after_edits: true
   test:
     agent: dsh
     provider: automodel

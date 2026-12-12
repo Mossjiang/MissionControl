@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 STAGES = ("plan", "dev", "test")
+_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 
 
 class RoutingError(RuntimeError):
@@ -14,6 +17,50 @@ class RoutingError(RuntimeError):
 
 class SecurityViolation(RoutingError):
     """Raised when a sensitive issue would use an external model."""
+
+
+def resolve_model_ref(value: Any, *, source: str = "model") -> str:
+    """Resolve a model name that may reference an environment variable.
+
+    Templates may use ``${ANTHROPIC_MODEL}``/``$ANTHROPIC_MODEL`` or a bare
+    environment name such as ``ANTHROPIC_MODEL``. A missing reference fails
+    closed instead of being sent to the agent CLI as a literal model name.
+    """
+    text = str(value).strip()
+    if not text:
+        raise RoutingError(f"{source}: model is empty")
+
+    expanded = os.path.expandvars(text)
+    if expanded != text:
+        if "$" in expanded or not expanded.strip():
+            raise RoutingError(
+                f"{source}: unresolved environment reference {text!r}"
+            )
+        return expanded
+
+    if "$" in text:
+        raise RoutingError(
+            f"{source}: unresolved environment reference {text!r}"
+        )
+
+    if _ENV_NAME.fullmatch(text):
+        if text not in os.environ:
+            raise RoutingError(
+                f"{source}: environment variable {text} is not set; "
+                "set it or use a literal model name"
+            )
+        resolved = os.environ[text].strip()
+        if not resolved:
+            raise RoutingError(f"{source}: environment variable {text} is empty")
+        return resolved
+
+    return text
+
+
+def _resolve_entry(entry: dict[str, Any], source: str) -> dict[str, Any]:
+    resolved = dict(entry)
+    resolved["model"] = resolve_model_ref(entry.get("model"), source=source)
+    return resolved
 
 
 def load_yaml(path: Path) -> dict[str, Any]:
@@ -32,6 +79,37 @@ def _validate_entry(entry: dict, label: str, require_agent: bool = True) -> None
             raise RoutingError(f"{label}: missing {key}")
     if not isinstance(entry.get("internal"), bool):
         raise RoutingError(f"{label}: 'internal' must be true or false")
+
+
+def _validate_stage_limits(entry: dict, label: str) -> None:
+    """Validate optional per-stage execution limits.
+
+    A misconfigured limit silently disables the guard, so fail at load time
+    instead of starting a run with a string or a negative budget.
+    """
+    for key in ("max_turns", "max_tool_calls"):
+        value = entry.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise RoutingError(f"{label}: {key} must be a positive integer")
+    budget = entry.get("max_budget_usd")
+    if budget is not None and (
+        isinstance(budget, bool)
+        or not isinstance(budget, (int, float))
+        or budget <= 0
+    ):
+        raise RoutingError(f"{label}: max_budget_usd must be a positive number")
+    checkpoint = entry.get("checkpoint_after_edits")
+    if checkpoint is not None and not isinstance(checkpoint, bool):
+        raise RoutingError(
+            f"{label}: checkpoint_after_edits must be true or false"
+        )
+    effort = entry.get("effort")
+    if effort is not None and (
+        not isinstance(effort, str) or not effort.strip()
+    ):
+        raise RoutingError(f"{label}: effort must be a non-empty string")
 
 
 def external_entries(template: dict[str, Any]) -> list[dict[str, Any]]:
@@ -73,7 +151,9 @@ def validate_template(template: dict[str, Any], source: str = "template") -> Non
     for stage in STAGES:
         if stage not in stages:
             raise RoutingError(f"{name}: missing stage {stage}")
-        _validate_entry(stages[stage], f"{name}.stages.{stage}")
+        label = f"{name}.stages.{stage}"
+        _validate_entry(stages[stage], label)
+        _validate_stage_limits(stages[stage], label)
     if template.get("internal_only"):
         offenders = external_entries(template)
         if offenders:
@@ -202,7 +282,20 @@ def resolve(
 
     template = templates[name]
     validate_template(template)
-    offenders = external_entries(template)
+    resolved = {
+        **template,
+        "orchestrator": _resolve_entry(
+            template["orchestrator"], f"{name}.orchestrator"
+        ),
+        "stages": {
+            stage: _resolve_entry(
+                template["stages"][stage], f"{name}.stages.{stage}"
+            )
+            for stage in STAGES
+        },
+    }
+    validate_template(resolved)
+    offenders = external_entries(resolved)
     if sensitive and offenders:
         raise SecurityViolation(
             f"sensitive issue resolved to {name}, which has external entries: {offenders}"
@@ -216,8 +309,8 @@ def resolve(
         "template_sensitivity": template.get("sensitivity"),
         "override": override,
         "routing_reason": "override" if override else ("jira_policy" if sensitive else "default"),
-        "orchestrator": template["orchestrator"],
-        "stages": template["stages"],
+        "orchestrator": resolved["orchestrator"],
+        "stages": resolved["stages"],
         "all_internal": not offenders,
         "external_entries": offenders,
     }

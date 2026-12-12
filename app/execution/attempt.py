@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
+import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,6 +20,7 @@ from app.execution.manifest import (
 )
 from app.execution.paths import wsl_to_win
 from app.execution.runtime import CommandResult
+from app.execution.stream import StreamCounter
 from app.test_runner.planner import TestPlan
 from app.test_runner.runner import TestReport, TestRunner
 
@@ -29,6 +33,9 @@ class AgentRunSpec:
     timeout_sec: int = 1800
     runtime: str = "wsl"
     env_from_dsh: list[str] = field(default_factory=list)
+    max_turns: int | None = None
+    max_tool_calls: int | None = None
+    windows_git_shim: bool = False
 
 
 @dataclass(frozen=True)
@@ -42,6 +49,7 @@ class AttemptSpec:
     required_artifacts: list[str]
     test_plan: TestPlan | None = None
     test_toolchain: dict[str, str] | None = None
+    initial_patch: str | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +66,18 @@ class AttemptResult:
     agent_exit_code: int | None
     manifest: ArtifactManifest | None
     test_report: TestReport | None = None
+    turns: int = 0
+    tool_calls: int = 0
+    cost_usd: float | None = None
+    input_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    output_tokens: int = 0
+    duration_ms: int = 0
+    tool_names: dict[str, int] = field(default_factory=dict)
+    terminal_reason: str | None = None
+    cap_hit: str | None = None
+    failure_class: str | None = None
+    failure_artifacts: tuple[str, ...] = ()
 
 
 class AgentExecutor(Protocol):
@@ -136,6 +156,24 @@ class SubprocessAgentExecutor:
             return self._run_windows_dsh(
                 spec, cwd=cwd, log_path=log_path, cancel_event=cancel_event
             )
+        return self._run_streaming(
+            spec, cwd=cwd, log_path=log_path, cancel_event=cancel_event
+        )
+
+    def _run_streaming(
+        self,
+        spec: AgentRunSpec,
+        *,
+        cwd: Path,
+        log_path: Path,
+        cancel_event=None,
+    ) -> CommandResult:
+        """Run a POSIX agent while counting stream events live.
+
+        Claude Code emits one JSON object per line.  Reading stdout
+        incrementally lets the executor stop at ``max_tool_calls``/``max_turns``
+        instead of waiting for the USD budget to run out.
+        """
         started = time.monotonic()
         env = {**os.environ, **spec.env} if spec.env else None
         try:
@@ -174,42 +212,116 @@ class SubprocessAgentExecutor:
             )
             return result
 
-        status = "success"
-        stdout = ""
-        stderr = ""
-        first = True
-        while True:
+        counter = StreamCounter(
+            max_turns=spec.max_turns, max_tool_calls=spec.max_tool_calls
+        )
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+        cap_event = threading.Event()
+
+        def _read_stdout() -> None:
             try:
-                stdout, stderr = process.communicate(
-                    input=spec.stdin if first else None, timeout=0.1
-                )
+                if process.stdout is not None:
+                    for line in process.stdout:
+                        stdout_chunks.append(line)
+                        if counter.feed_line(line):
+                            cap_event.set()
+                            break
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    if process.stdout is not None:
+                        process.stdout.close()
+                except OSError:
+                    pass
+
+        def _read_stderr() -> None:
+            try:
+                if process.stderr is not None:
+                    for line in process.stderr:
+                        stderr_chunks.append(line)
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    if process.stderr is not None:
+                        process.stderr.close()
+                except OSError:
+                    pass
+
+        try:
+            if process.stdin is not None:
+                if spec.stdin:
+                    process.stdin.write(spec.stdin)
+                process.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+
+        stdout_reader = threading.Thread(
+            target=_read_stdout, name="agent-stdout", daemon=True
+        )
+        stderr_reader = threading.Thread(
+            target=_read_stderr, name="agent-stderr", daemon=True
+        )
+        stdout_reader.start()
+        stderr_reader.start()
+
+        status = "success"
+        while True:
+            if cap_event.wait(0.1):
+                status = "tool_budget_exceeded"
+                _kill_process(process)
                 break
+            if process.poll() is not None:
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                status = "cancelled"
+                _kill_process(process)
+                break
+            if time.monotonic() - started >= spec.timeout_sec:
+                status = "timeout"
+                _kill_process(process)
+                break
+
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _kill_process(process)
+            try:
+                process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                first = False
-                if cancel_event is not None and cancel_event.is_set():
-                    status = "cancelled"
-                    _kill_process(process)
-                    stdout, stderr = process.communicate()
-                    break
-                if time.monotonic() - started >= spec.timeout_sec:
-                    status = "timeout"
-                    _kill_process(process)
-                    stdout, stderr = process.communicate()
-                    break
+                pass
+        stdout_reader.join(timeout=2)
+        stderr_reader.join(timeout=2)
 
         exit_code = process.returncode
         if status == "success" and exit_code != 0:
             status = "failed"
+        if status == "success" and counter.exceeded:
+            # The agent finished after crossing the cap; still report the cap.
+            status = "tool_budget_exceeded"
+
+        stats = counter.stats
         result = CommandResult(
             runtime="agent",
             command=" ".join(spec.command),
             cwd=str(cwd),
             status=status,
             exit_code=exit_code,
-            stdout=stdout or "",
-            stderr=stderr or "",
+            stdout="".join(stdout_chunks),
+            stderr="".join(stderr_chunks),
             duration_ms=int((time.monotonic() - started) * 1000),
             log_path=str(log_path),
+            turns=stats.turns,
+            tool_calls=stats.tool_calls,
+            cap_hit=counter.exceeded,
+            terminal_reason=stats.terminal_reason,
+            cost_usd=stats.cost_usd,
+            input_tokens=stats.input_tokens,
+            cache_read_input_tokens=stats.cache_read_input_tokens,
+            output_tokens=stats.output_tokens,
+            tool_names=stats.tool_names,
         )
         _write_agent_log(
             log_path,
@@ -345,6 +457,18 @@ class SubprocessAgentExecutor:
         exit_code = process.returncode
         if status == "success" and exit_code != 0:
             status = "failed"
+
+        # dsh runs through cmd.exe, so the process tree cannot be stopped by
+        # killing the intermediate process.  Count the NDJSON after completion
+        # and still surface the cap as a distinct failure.
+        counter = StreamCounter(
+            max_turns=spec.max_turns, max_tool_calls=spec.max_tool_calls
+        )
+        for line in (stdout or "").splitlines():
+            counter.feed_line(line)
+        stats = counter.stats
+        if status == "success" and counter.exceeded:
+            status = "tool_budget_exceeded"
         result = CommandResult(
             runtime="windows-dsh",
             command=cmd_line,
@@ -355,6 +479,15 @@ class SubprocessAgentExecutor:
             stderr=stderr or "",
             duration_ms=int((time.monotonic() - started) * 1000),
             log_path=str(log_path),
+            turns=stats.turns,
+            tool_calls=stats.tool_calls,
+            cap_hit=counter.exceeded,
+            terminal_reason=stats.terminal_reason,
+            cost_usd=stats.cost_usd,
+            input_tokens=stats.input_tokens,
+            cache_read_input_tokens=stats.cache_read_input_tokens,
+            output_tokens=stats.output_tokens,
+            tool_names=stats.tool_names,
         )
         _write_agent_log(
             log_path,
@@ -420,10 +553,234 @@ class AttemptRunner:
             )
         return None
 
+    def _classify_agent_failure(
+        self, spec: AttemptSpec, agent_result: CommandResult
+    ) -> tuple[str | None, str | None]:
+        """Return (failure_class, reason) for budget-style terminations.
+
+        These are not product-code failures: the attempt must stay
+        distinguishable from a broken edit or a failing test so the retry gate
+        can offer the right action.
+        """
+        if spec.stage != "dev":
+            return None, None
+        if agent_result.status == "tool_budget_exceeded":
+            cap = agent_result.cap_hit or "tool_calls"
+            return (
+                "dev_tool_budget_exceeded",
+                "dev_tool_budget_exceeded: "
+                f"{cap} reached ({agent_result.tool_calls} tool calls, "
+                f"{agent_result.turns} turns)",
+            )
+        if agent_result.terminal_reason in (
+            "budget_exhausted",
+            "error_max_budget_usd",
+        ):
+            cost = (
+                f", cost_usd={agent_result.cost_usd}"
+                if agent_result.cost_usd is not None
+                else ""
+            )
+            return (
+                "dev_budget_exhausted",
+                "dev_budget_exhausted: terminal_reason="
+                f"{agent_result.terminal_reason}{cost}",
+            )
+        return None, None
+
+    def _capture_patch(self, worktree: Worktree) -> str:
+        """Stage everything, then return the full diff against the base commit."""
+        self.git_workspace.stage_all(worktree)
+        return self.git_workspace.diff_staged(worktree)
+
+    def _checkpoint_dev_worktree(
+        self, spec: AttemptSpec, worktree: Worktree
+    ) -> tuple[str, str | None, str | None]:
+        """Preserve the diff and commit uncommitted work after a budget stop.
+
+        The dev contract orders commit before optional verification.  When the
+        harness has to stop the agent, it performs the missing checkpoint so
+        the attempt ends clean and recoverable instead of dirty with no
+        manifest.
+        """
+        patch = ""
+        checkpoint_commit: str | None = None
+        problem: str | None = None
+        try:
+            patch = self._capture_patch(worktree)
+            status = self.git_workspace.status(worktree)
+            if status:
+                checkpoint_commit = self.git_workspace.commit(
+                    worktree,
+                    f"dev: checkpoint after budget stop ({spec.attempt_id})",
+                )
+            else:
+                head = self.git_workspace.head(worktree)
+                if head != worktree.base_commit:
+                    checkpoint_commit = head
+        except WorkspaceError as exc:
+            problem = f"checkpoint commit failed: {exc}"
+        return patch, checkpoint_commit, problem
+
+    def _patch_failure(
+        self,
+        spec: AttemptSpec,
+        artifact_dir: Path,
+        worktree: Worktree,
+        exc: WorkspaceError,
+    ) -> AttemptResult:
+        """Record an explicit patch-apply failure without running the agent."""
+        reason = f"patch_apply_failed: {exc}"
+        agent_result = CommandResult(
+            runtime="patch",
+            command="git apply",
+            cwd=str(worktree.path),
+            status="failed",
+            exit_code=None,
+            stdout="",
+            stderr=str(exc),
+            duration_ms=0,
+        )
+        artifacts = self._write_failure_artifacts(
+            spec,
+            artifact_dir,
+            problems=[reason],
+            agent_result=agent_result,
+            patch_text=spec.initial_patch or "",
+            checkpoint_commit=None,
+            classes=["patch_apply_failed"],
+        )
+        return AttemptResult(
+            run_id=spec.run_id,
+            attempt_id=spec.attempt_id,
+            stage=spec.stage,
+            accepted=False,
+            reason=reason,
+            worktree_path=str(worktree.path),
+            base_commit=spec.base_commit,
+            result_commit=self.git_workspace.head(worktree),
+            agent_status="failed",
+            agent_exit_code=None,
+            manifest=None,
+            failure_class="patch_apply_failed",
+            failure_artifacts=artifacts,
+        )
+
+    @staticmethod
+    def _failure_classes(problems: list[str], cap_class: str | None) -> list[str]:
+        classes: list[str] = []
+        if cap_class:
+            classes.append(cap_class)
+        hints = (
+            ("patch_apply_failed", "patch_apply_failed"),
+            ("missing manifest", "missing_manifest"),
+            ("missing artifact", "missing_artifact"),
+            ("dirty worktree", "dirty_worktree"),
+            ("tests failed", "tests_failed"),
+            ("invalid result_commit", "invalid_result_commit"),
+            ("result_commit does not match", "invalid_result_commit"),
+            ("checkpoint commit failed", "checkpoint_failed"),
+            ("agent failed", "agent_failed"),
+            ("agent timeout", "agent_timeout"),
+            ("agent cancelled", "agent_cancelled"),
+        )
+        for problem in problems:
+            for needle, name in hints:
+                if needle in problem and name not in classes:
+                    classes.append(name)
+        return classes
+
+    def _write_failure_artifacts(
+        self,
+        spec: AttemptSpec,
+        artifact_dir: Path,
+        *,
+        problems: list[str],
+        agent_result: CommandResult,
+        patch_text: str,
+        checkpoint_commit: str | None,
+        classes: list[str],
+    ) -> tuple[str, ...]:
+        reason = "; ".join(problems)
+        files = sorted(
+            {
+                match.group(2)
+                for match in re.finditer(
+                    r"^diff --git a/(.+?) b/(.+?)$", patch_text, re.MULTILINE
+                )
+            }
+        )
+        summary = [
+            f"# Failed {spec.stage} attempt {spec.attempt_id}",
+            "",
+            f"- Reason: {reason}",
+            f"- Agent status: {agent_result.status} "
+            f"(exit {agent_result.exit_code})",
+            f"- Turns: {agent_result.turns}",
+            f"- Tool calls: {agent_result.tool_calls}",
+        ]
+        if agent_result.cap_hit:
+            summary.append(f"- Cap reached: {agent_result.cap_hit}")
+        if agent_result.cost_usd is not None:
+            summary.append(f"- Cost (USD): {agent_result.cost_usd}")
+        summary.append(
+            f"- Tokens: input={agent_result.input_tokens}, "
+            f"cache_read={agent_result.cache_read_input_tokens}, "
+            f"output={agent_result.output_tokens}"
+        )
+        if checkpoint_commit:
+            summary.append(f"- Checkpoint commit: {checkpoint_commit}")
+        summary += ["", "## Files changed", ""]
+        summary += [f"- {path}" for path in files] if files else ["(none)"]
+        if patch_text:
+            summary += [
+                "",
+                "## Diff (truncated)",
+                "",
+                "```diff",
+                patch_text[:3000],
+                "```",
+            ]
+        summary.append("")
+
+        failure = {
+            "stage": spec.stage,
+            "attempt_id": spec.attempt_id,
+            "base_commit": spec.base_commit,
+            "reason": reason,
+            "classes": classes,
+            "agent_status": agent_result.status,
+            "agent_exit_code": agent_result.exit_code,
+            "turns": agent_result.turns,
+            "tool_calls": agent_result.tool_calls,
+            "cap_hit": agent_result.cap_hit,
+            "terminal_reason": agent_result.terminal_reason,
+            "cost_usd": agent_result.cost_usd,
+            "input_tokens": agent_result.input_tokens,
+            "cache_read_input_tokens": agent_result.cache_read_input_tokens,
+            "output_tokens": agent_result.output_tokens,
+            "tool_names": agent_result.tool_names,
+            "duration_ms": agent_result.duration_ms,
+            "checkpoint_commit": checkpoint_commit,
+        }
+        (artifact_dir / "failed.patch").write_text(patch_text, encoding="utf-8")
+        (artifact_dir / "failed_diff.md").write_text(
+            "\n".join(summary), encoding="utf-8"
+        )
+        (artifact_dir / "failure.json").write_text(
+            json.dumps(failure, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return ("failed.patch", "failed_diff.md", "failure.json")
+
     def run(self, spec: AttemptSpec) -> AttemptResult:
         artifact_dir = Path(spec.artifact_dir)
         artifact_dir.mkdir(parents=True, exist_ok=True)
         worktree = self.git_workspace.prepare(spec.attempt_id, spec.base_commit)
+        if spec.initial_patch is not None:
+            try:
+                self.git_workspace.apply_patch(worktree, spec.initial_patch)
+            except WorkspaceError as exc:
+                return self._patch_failure(spec, artifact_dir, worktree, exc)
         agent_result = self.executor.run(
             spec.agent,
             cwd=worktree.path,
@@ -431,10 +788,22 @@ class AttemptRunner:
         )
 
         problems: list[str] = []
-        if agent_result.status != "success":
+        cap_class, cap_reason = self._classify_agent_failure(spec, agent_result)
+        if cap_reason:
+            problems.append(cap_reason)
+        elif agent_result.status != "success":
             problems.append(
                 f"agent {agent_result.status} (exit {agent_result.exit_code})"
             )
+
+        patch_text = ""
+        checkpoint_commit: str | None = None
+        if cap_class:
+            patch_text, checkpoint_commit, checkpoint_problem = (
+                self._checkpoint_dev_worktree(spec, worktree)
+            )
+            if checkpoint_problem:
+                problems.append(checkpoint_problem)
 
         manifest: ArtifactManifest | None = None
         manifest_path = artifact_dir / "manifest.json"
@@ -501,6 +870,24 @@ class AttemptRunner:
             if not test_report.passed:
                 problems.append(f"tests failed: {test_report.reason}")
 
+        failure_artifacts: tuple[str, ...] = ()
+        failure_classes = self._failure_classes(problems, cap_class)
+        if problems:
+            if not patch_text:
+                try:
+                    patch_text = self._capture_patch(worktree)
+                except WorkspaceError:
+                    patch_text = ""
+            failure_artifacts = self._write_failure_artifacts(
+                spec,
+                artifact_dir,
+                problems=problems,
+                agent_result=agent_result,
+                patch_text=patch_text,
+                checkpoint_commit=checkpoint_commit,
+                classes=failure_classes,
+            )
+
         return AttemptResult(
             run_id=spec.run_id,
             attempt_id=spec.attempt_id,
@@ -514,4 +901,16 @@ class AttemptRunner:
             agent_exit_code=agent_result.exit_code,
             manifest=manifest,
             test_report=test_report,
+            turns=agent_result.turns,
+            tool_calls=agent_result.tool_calls,
+            cost_usd=agent_result.cost_usd,
+            input_tokens=agent_result.input_tokens,
+            cache_read_input_tokens=agent_result.cache_read_input_tokens,
+            output_tokens=agent_result.output_tokens,
+            duration_ms=agent_result.duration_ms,
+            tool_names=agent_result.tool_names,
+            terminal_reason=agent_result.terminal_reason,
+            cap_hit=agent_result.cap_hit,
+            failure_class=failure_classes[0] if failure_classes else None,
+            failure_artifacts=failure_artifacts,
         )

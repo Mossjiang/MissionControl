@@ -47,6 +47,8 @@ export default function Evaluation() {
                 <th>Test</th>
                 <th>External</th>
                 <th>Cost</th>
+                <th>Turns</th>
+                <th>Cache read</th>
                 <th>Duration</th>
               </tr>
             </thead>
@@ -118,7 +120,7 @@ function ScorecardCells({ scorecard }: { scorecard?: Scorecard }) {
   if (!scorecard?.available) {
     return (
       <>
-        <td className="text-[var(--muted)]" colSpan={6}>
+        <td className="text-[var(--muted)]" colSpan={8}>
           no spans
         </td>
       </>
@@ -131,6 +133,8 @@ function ScorecardCells({ scorecard }: { scorecard?: Scorecard }) {
       <td>{scorecard.test_pass ? 'pass' : 'not passed'}</td>
       <td>{scorecard.zero_external_calls ? 'none' : scorecard.external_scopes.join(', ')}</td>
       <td>${scorecard.cost_usd.toFixed(4)}</td>
+      <td>{scorecard.turns}</td>
+      <td>{scorecard.cache_read_input_tokens.toLocaleString()}</td>
       <td>{Math.round(scorecard.duration_ms)} ms</td>
     </>
   );

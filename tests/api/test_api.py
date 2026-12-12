@@ -30,8 +30,8 @@ class FakeController:
         if self.error:
             raise self.error
 
-    async def retry(self, run_id: str) -> None:
-        self.calls.append(("retry", {"run_id": run_id}))
+    async def retry(self, run_id: str, decision: dict | None = None) -> None:
+        self.calls.append(("retry", {"run_id": run_id, "decision": decision}))
         if self.error:
             raise self.error
 
