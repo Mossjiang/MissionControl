@@ -24,6 +24,7 @@ export default function Sessions() {
   const [tab, setTab] = useState<'active' | 'history'>('active');
   const [newOpen, setNewOpen] = useState(searchParams.get('new') === '1');
   const [ticketKey, setTicketKey] = useState('');
+  const [filter, setFilter] = useState(searchParams.get('q') ?? '');
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const { data = [], isLoading, error } = useQuery({
@@ -53,6 +54,10 @@ export default function Sessions() {
   const active = data.filter((run) => ACTIVE.includes(run.status));
   const history = data.filter((run) => !ACTIVE.includes(run.status));
   const shown = tab === 'active' ? active : history;
+  const normalizedFilter = filter.trim().toLowerCase();
+  const filtered = normalizedFilter
+    ? shown.filter((run) => run.run_id.toLowerCase().includes(normalizedFilter))
+    : shown;
   const selectedRun = data.find((run) => run.run_id === selected);
 
   async function createSession() {
@@ -143,7 +148,7 @@ export default function Sessions() {
           </CardContent>
         </Card>
       ) : null}
-      <div className="flex gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <button
           className={`rounded-lg px-3 py-1.5 text-sm ${tab === 'active' ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : 'text-[var(--muted)]'}`}
           onClick={() => setTab('active')}
@@ -156,6 +161,21 @@ export default function Sessions() {
         >
           History ({history.length})
         </button>
+        <label className="flex items-center gap-2 text-xs text-[var(--muted)]">
+          任务号过滤
+          <input
+            aria-label="按任务号过滤"
+            className="h-8 w-52 rounded-lg border border-[var(--border)] bg-white px-2 text-sm text-[var(--foreground)] outline-none focus:ring-2 focus:ring-[var(--accent)]"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+            placeholder="例如 DEMO-101"
+          />
+        </label>
+        {normalizedFilter ? (
+          <span className="text-xs text-[var(--muted)]">
+            {filtered.length} / {shown.length}
+          </span>
+        ) : null}
       </div>
       <div className="grid gap-4 xl:grid-cols-[20rem_1fr]">
         <Card>
@@ -163,10 +183,14 @@ export default function Sessions() {
             <CardTitle>{tab === 'active' ? 'Active sessions' : 'Past sessions'}</CardTitle>
           </CardHeader>
           <CardContent className="space-y-2">
-            {shown.length === 0 ? (
-              <p className="text-sm text-[var(--muted)]">No sessions here.</p>
+            {filtered.length === 0 ? (
+              <p className="text-sm text-[var(--muted)]">
+                {normalizedFilter
+                  ? '没有匹配的任务号。'
+                  : 'No sessions here.'}
+              </p>
             ) : null}
-            {shown.map((run) => (
+            {filtered.map((run) => (
               <SessionRow
                 key={run.run_id}
                 run={run}
@@ -178,6 +202,7 @@ export default function Sessions() {
         </Card>
         {selected ? (
           <Chat
+            key={selected}
             runId={selected}
             status={selectedRun?.status}
             onTerminate={terminate}

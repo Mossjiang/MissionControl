@@ -84,9 +84,12 @@ test('lists active sessions and terminates one', async () => {
     expect(api.postRunAction).toHaveBeenCalledWith('DEMO-1', 'abort'),
   );
 
-  fireEvent.change(screen.getByRole('textbox'), {
-    target: { value: '测试通过了吗？' },
-  });
+  fireEvent.change(
+    screen.getByPlaceholderText('问关于这个 run 的问题，或请 agent 解释下一步…'),
+    {
+      target: { value: '测试通过了吗？' },
+    },
+  );
   fireEvent.click(screen.getByRole('button', { name: '发送' }));
 
   await waitFor(() =>
@@ -223,4 +226,113 @@ test('renders review requests and human decisions as session messages', async ()
   expect(await screen.findByText('dev 阶段失败，等待人工决定。')).toBeInTheDocument();
   expect(screen.getByText('人工操作：人工要求重试（continue-from-patch）。')).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+});
+
+test('refreshes the right-hand session when switching runs', async () => {
+  FakeEventSource.instances = [];
+  api.fetchRuns.mockResolvedValue([
+    {
+      run_id: 'DEMO-1',
+      status: 'in_progress',
+      stage: 'dev',
+      template: 'standard',
+      sensitive: false,
+      updated_at: '2026-12-07T00:00:00Z',
+      attempts: 1,
+      last_event_type: 'attempt_started',
+    },
+    {
+      run_id: 'DEMO-2',
+      status: 'in_progress',
+      stage: 'plan',
+      template: 'standard',
+      sensitive: false,
+      updated_at: '2026-12-07T00:00:00Z',
+      attempts: 1,
+      last_event_type: 'attempt_started',
+    },
+  ]);
+  vi.stubGlobal('EventSource', FakeEventSource);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <Sessions />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(await screen.findByText('DEMO-1'));
+  const firstSource = FakeEventSource.instances.at(-1);
+  act(() => {
+    firstSource?.emit('user_message', {
+      seq: 1,
+      type: 'user_message',
+      payload: { message: 'first session event' },
+    });
+  });
+  expect(await screen.findByText('first session event')).toBeInTheDocument();
+
+  fireEvent.click(screen.getAllByText('DEMO-2')[0]);
+  await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(1));
+  const secondSource = FakeEventSource.instances.at(-1);
+  act(() => {
+    secondSource?.emit('user_message', {
+      seq: 1,
+      type: 'user_message',
+      payload: { message: 'second session event' },
+    });
+  });
+
+  expect(await screen.findByText('second session event')).toBeInTheDocument();
+  expect(screen.queryByText('first session event')).not.toBeInTheDocument();
+});
+
+test('filters sessions by task key', async () => {
+  FakeEventSource.instances = [];
+  api.fetchRuns.mockResolvedValue([
+    {
+      run_id: 'DEMO-1',
+      status: 'in_progress',
+      stage: 'dev',
+      template: 'standard',
+      sensitive: false,
+      updated_at: '2026-12-07T00:00:00Z',
+      attempts: 1,
+      last_event_type: 'attempt_started',
+    },
+    {
+      run_id: 'DEMO-2',
+      status: 'in_progress',
+      stage: 'plan',
+      template: 'standard',
+      sensitive: false,
+      updated_at: '2026-12-07T00:00:00Z',
+      attempts: 1,
+      last_event_type: 'attempt_started',
+    },
+  ]);
+  vi.stubGlobal('EventSource', FakeEventSource);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <Sessions />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  expect(await screen.findByText('DEMO-1')).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText('按任务号过滤'), {
+    target: { value: 'DEMO-2' },
+  });
+
+  expect(screen.queryByText('DEMO-1')).not.toBeInTheDocument();
+  expect(screen.getByText('DEMO-2')).toBeInTheDocument();
 });
