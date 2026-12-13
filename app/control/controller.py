@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import time
+import threading
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -11,13 +11,18 @@ from app.api.context import InvalidAction
 from app.config.loader import ProjectRegistry, ProjectNotFound
 from app.config.locator import jira_project_key
 from app.evaluation.tracing import TracingSession
+from app.events.projection import summarize_run
 from app.events.store import EventStore
 from app.evidence.screenshots import PlaywrightCapturer, ScreenshotEvidence
 from app.execution.attempt import AgentExecutor, SubprocessAgentExecutor
+from app.execution.code_search import SembleSearcher
+from app.execution.processes import ProcessIdentity, terminate_verified
 from app.knowledge.store import KnowledgeStore
 from app.orchestrator.runtime import OrchestratorRuntime
+from app.routing.resolver import load_templates, validate_stage_overrides
 
 JiraFactory = Callable[[], Awaitable[object]]
+ProcessTerminator = Callable[[ProcessIdentity, list[str]], bool]
 
 
 class JiraRunController:
@@ -34,10 +39,12 @@ class JiraRunController:
         templates_dir: Path,
         transition_name: str = "解决问题",
         executor: AgentExecutor | None = None,
+        process_terminator: ProcessTerminator | None = None,
+        code_search: SembleSearcher | None = None,
     ) -> None:
         self.registry = registry
         self.projects_path = Path(projects_path)
-        self.runs_root = Path(runs_root)
+        self.runs_root = Path(runs_root).expanduser().resolve()
         self.event_store = event_store
         self.jira_factory = jira_factory
         self.templates_dir = Path(templates_dir)
@@ -48,6 +55,11 @@ class JiraRunController:
         self._tracers: dict[str, TracingSession] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._results: dict[str, dict] = {}
+        self._stop_events: dict[str, threading.Event] = {}
+        self.process_terminator = process_terminator or terminate_verified
+        self.code_search = code_search or SembleSearcher.discover(
+            Path(__file__).resolve().parents[2], self.runs_root
+        )
 
     def _unique_run_id(self, ticket_key: str) -> str:
         candidate = ticket_key
@@ -86,20 +98,51 @@ class JiraRunController:
             attempt_id=attempt_id,
         )
 
-    async def start(self, ticket_key: str) -> dict:
+    async def start(
+        self,
+        ticket_key: str,
+        *,
+        template: str | None = None,
+        stage_overrides: dict | None = None,
+    ) -> dict:
         ticket_key = ticket_key.strip()
         if not ticket_key:
             raise InvalidAction("ticket key is required")
+        try:
+            validate_stage_overrides(stage_overrides)
+        except Exception as exc:
+            raise InvalidAction(str(exc)) from exc
+        if template is not None:
+            try:
+                available = load_templates(self.templates_dir)
+            except Exception as exc:
+                raise InvalidAction(str(exc)) from exc
+            if template not in available:
+                raise InvalidAction(f"unknown template: {template}")
         run_id = self._unique_run_id(ticket_key)
         run_dir = self.runs_root / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         self._append(
             run_id,
             "session_created",
-            {"ticket_key": ticket_key, "status": "starting"},
+            {
+                "ticket_key": ticket_key,
+                "status": "starting",
+                "template_override": template,
+                "stage_overrides": stage_overrides or {},
+            },
         )
+        stop_event = threading.Event()
+        self._stop_events[run_id] = stop_event
         task = asyncio.create_task(
-            self._start_session(run_id, ticket_key, run_dir)
+            self._start_session(
+                run_id,
+                ticket_key,
+                run_dir,
+                stop_event=stop_event,
+                template_override=template,
+                stage_overrides=stage_overrides,
+            )
         )
         self._tasks[run_id] = task
         task.add_done_callback(
@@ -110,7 +153,14 @@ class JiraRunController:
         return {"run_id": run_id, "status": "starting", "interrupt": []}
 
     async def _start_session(
-        self, run_id: str, ticket_key: str, run_dir: Path
+        self,
+        run_id: str,
+        ticket_key: str,
+        run_dir: Path,
+        *,
+        stop_event: threading.Event,
+        template_override: str | None = None,
+        stage_overrides: dict | None = None,
     ) -> None:
         tracer: TracingSession | None = None
         saver_cm = None
@@ -140,6 +190,18 @@ class JiraRunController:
             )
             if not repo_path.exists():
                 raise InvalidAction(f"baseline repo does not exist: {repo_path}")
+            if stop_event.is_set():
+                self._append(
+                    run_id,
+                    "run_stopped",
+                    {
+                        "reason": "user_stopped",
+                        "stage": "starting",
+                        "agent_terminated": False,
+                    },
+                    stage="starting",
+                )
+                return
 
             saver_cm = AsyncSqliteSaver.from_conn_string(
                 str(run_dir / "checkpoint.sqlite")
@@ -162,11 +224,31 @@ class JiraRunController:
                 screenshot_evidence=ScreenshotEvidence(
                     PlaywrightCapturer(), jira
                 ),
+                stop_event=stop_event,
+                code_search=self.code_search,
             )
             self._runtimes[run_id] = (runtime, saver_cm)
             self._tracers[run_id] = tracer
             registered = True
-            result = await runtime.invoke(ticket, run_id=run_id, run_dir=run_dir)
+            result = await runtime.invoke(
+                ticket,
+                run_id=run_id,
+                run_dir=run_dir,
+                template_override=template_override,
+                stage_overrides=stage_overrides,
+            )
+            if stop_event.is_set() and result.get("__interrupt__"):
+                # The stop request raced with a gate transition.  Resolve the
+                # just-opened gate as abort instead of leaving it open under a
+                # "stopping" status.
+                try:
+                    result = await runtime.resume(run_id, {"action": "abort"})
+                except Exception as exc:
+                    self._append(
+                        run_id,
+                        "action_failed",
+                        {"action": "stop", "reason": str(exc)[:2000]},
+                    )
             self._results[run_id] = result
         except asyncio.CancelledError:
             raise
@@ -228,19 +310,161 @@ class JiraRunController:
     async def reject(self, run_id: str) -> None:
         await self._schedule_resume(run_id, {"approved": False}, "reject")
 
-    async def retry(self, run_id: str) -> None:
-        await self._schedule_resume(run_id, {"action": "retry"}, "retry")
+    async def retry(self, run_id: str, decision: dict | None = None) -> None:
+        value = {"action": "retry", **(decision or {})}
+        await self._schedule_resume(run_id, value, "retry")
+
+    async def limit_continue(
+        self, run_id: str, decision: dict | None = None
+    ) -> None:
+        value = {**(decision or {}), "action": "continue"}
+        await self._schedule_resume(run_id, value, "limit-continue")
+
+    async def limit_restart(
+        self, run_id: str, decision: dict | None = None
+    ) -> None:
+        value = {**(decision or {}), "action": "restart-summary"}
+        await self._schedule_resume(run_id, value, "limit-restart")
 
     async def abort(self, run_id: str) -> None:
         await self._schedule_resume(run_id, {"action": "abort"}, "abort")
 
+    async def stop(self, run_id: str) -> None:
+        summary = summarize_run(self.event_store, run_id)
+        if summary is None:
+            raise InvalidAction(f"run not found: {run_id}")
+        if summary.status in ("done", "blocked"):
+            raise InvalidAction("run is not running")
+
+        entry = self._runtimes.get(run_id)
+        task = self._tasks.get(run_id)
+        stop_event = self._stop_events.get(run_id)
+
+        if task is not None and not task.done():
+            if stop_event is not None:
+                if stop_event.is_set():
+                    return
+                stop_event.set()
+            runtime = entry[0] if entry is not None else None
+            request_stop = getattr(runtime, "request_stop", None)
+            if callable(request_stop):
+                request_stop()
+            self._append(
+                run_id,
+                "run_stop_requested",
+                {
+                    "reason": "user_requested",
+                    "stage": summary.stage,
+                },
+                stage=summary.stage,
+            )
+            return
+
+        if summary.status in ("planned", "waiting_retry", "waiting_limit"):
+            await self.abort(run_id)
+            return
+
+        if stop_event is not None:
+            stop_event.set()
+        self._append(
+            run_id,
+            "run_stopped",
+            {
+                "reason": "no_active_runtime",
+                "stage": summary.stage,
+                "agent_terminated": False,
+            },
+            stage=summary.stage,
+        )
+
+    def reconcile_interrupted_runs(self, run_ids: list[str]) -> None:
+        """Mark runs left mid-attempt by a previous process, killing verified agents."""
+
+        for run_id in run_ids:
+            events = self.event_store.list_events(run_id)
+            if not events or events[-1].type == "run_stopped":
+                continue
+            attempt_id = None
+            stage = next(
+                (event.stage for event in reversed(events) if event.stage),
+                None,
+            )
+            identity: ProcessIdentity | None = None
+            for event in reversed(events):
+                if event.type != "agent_started":
+                    continue
+                candidate = event.attempt_id or (event.payload or {}).get(
+                    "attempt_id"
+                )
+                finished = any(
+                    later.seq > event.seq
+                    and later.type in ("attempt_finished", "test_finished")
+                    and (
+                        not candidate
+                        or later.attempt_id == candidate
+                        or (later.payload or {}).get("attempt_id") == candidate
+                    )
+                    for later in events
+                )
+                if finished:
+                    break
+                payload = event.payload or {}
+                pid = payload.get("pid")
+                start_ticks = payload.get("start_ticks")
+                if isinstance(pid, int) and pid > 0 and isinstance(
+                    start_ticks, int
+                ):
+                    pgid = payload.get("pgid")
+                    identity = ProcessIdentity(
+                        pid=pid,
+                        pgid=pgid if isinstance(pgid, int) else pid,
+                        start_ticks=start_ticks,
+                    )
+                attempt_id = candidate if isinstance(candidate, str) else None
+                stage = event.stage or payload.get("stage") or stage
+                break
+
+            terminated = False
+            if identity is not None:
+                markers = [
+                    text
+                    for text in (run_id, attempt_id)
+                    if isinstance(text, str) and text
+                ]
+                try:
+                    terminated = bool(self.process_terminator(identity, markers))
+                except Exception:
+                    terminated = False
+            self._append(
+                run_id,
+                "run_stopped",
+                {
+                    "reason": "backend_restart",
+                    "stage": stage,
+                    "attempt_id": attempt_id,
+                    "agent_pid": identity.pid if identity else None,
+                    "agent_terminated": terminated,
+                },
+                stage=stage,
+                attempt_id=attempt_id,
+            )
+
     async def close(self) -> None:
+        for stop_event in self._stop_events.values():
+            stop_event.set()
+        for runtime, _ in self._runtimes.values():
+            request_stop = getattr(runtime, "request_stop", None)
+            if callable(request_stop):
+                request_stop("server_shutdown")
         tasks = list(self._tasks.values())
-        for task in tasks:
-            task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            _done, pending = await asyncio.wait(tasks, timeout=15)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
+        self._stop_events.clear()
         for tracer in list(self._tracers.values()):
             tracer.shutdown()
         self._tracers.clear()

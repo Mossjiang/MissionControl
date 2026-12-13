@@ -122,6 +122,67 @@ def test_timeout_marks_failed(tmp_path: Path) -> None:
     assert result.passed is False
 
 
+def test_missing_build_tool_is_structured(tmp_path: Path) -> None:
+    class MissingToolRuntime:
+        def run(self, command: str, **kwargs):
+            return CommandResult(
+                runtime="windows",
+                command=command,
+                cwd=kwargs.get("cwd"),
+                status="failed",
+                exit_code=1,
+                stdout="",
+                stderr="The term 'msbuild' is not recognized as the name of a cmdlet",
+                duration_ms=1,
+            )
+
+    runner = TestRunner(runtime_factory=lambda name, toolchain: MissingToolRuntime())
+    result = runner.run(
+        plan(check("build", "msbuild x.sln"), runtime=Runtime.windows),
+        workspace_root=tmp_path,
+        artifacts_dir=tmp_path / "artifacts",
+    )
+
+    check_result = result.checks[0]
+    assert result.passed is False
+    assert check_result.status == "failed"
+    assert check_result.failure_class == "tool_missing"
+    assert check_result.detail and check_result.detail.startswith("tool_missing:")
+    assert "msbuild" in check_result.detail
+
+
+def test_toolchain_is_passed_to_the_runtime_factory(tmp_path: Path) -> None:
+    seen: list[dict[str, str] | None] = []
+
+    class OkRuntime:
+        def run(self, command: str, **kwargs):
+            return CommandResult(
+                runtime="wsl",
+                command=command,
+                cwd=kwargs.get("cwd"),
+                status="success",
+                exit_code=0,
+                stdout="",
+                stderr="",
+                duration_ms=1,
+            )
+
+    def factory(name: str, toolchain):
+        seen.append(toolchain)
+        return OkRuntime()
+
+    toolchain = {"msbuild": r"C:\tools\MSBuild\Current\Bin\MSBuild.exe"}
+    runner = TestRunner(runtime_factory=factory)
+    result = runner.run(
+        plan(check("build", "msbuild x.sln")),
+        workspace_root=tmp_path,
+        toolchain=toolchain,
+    )
+
+    assert result.passed is True
+    assert seen == [toolchain]
+
+
 def test_cwd_is_relative_to_component(tmp_path: Path) -> None:
     (tmp_path / "sub").mkdir()
     runner = TestRunner()

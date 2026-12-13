@@ -2,15 +2,22 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
 from app.execution.paths import is_windows_path, toolchain_dirs, win_to_wsl, wsl_to_win
 
-CommandStatus = Literal["success", "failed", "timeout", "cancelled"]
+CommandStatus = Literal[
+    "success",
+    "failed",
+    "timeout",
+    "cancelled",
+    "tool_budget_exceeded",
+]
 
 
 @dataclass(frozen=True)
@@ -24,6 +31,19 @@ class CommandResult:
     stderr: str
     duration_ms: int
     log_path: str | None = None
+    turns: int = 0
+    tool_calls: int = 0
+    cap_hit: str | None = None
+    terminal_reason: str | None = None
+    cost_usd: float | None = None
+    input_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    output_tokens: int = 0
+    tool_names: dict[str, int] = field(default_factory=dict)
+    session_id: str | None = None
+    cumulative_cost_usd: float | None = None
+    last_agent_text: str | None = None
+    last_write_content: str | None = None
 
 
 def _pwsh_quote(value: str) -> str:
@@ -99,6 +119,12 @@ def _kill_process(process: subprocess.Popen[str], windows: bool) -> None:
                 check=False,
             )
         except OSError:
+            pass
+    elif os.name == "posix":
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            return
+        except (OSError, ProcessLookupError):
             pass
     try:
         process.kill()

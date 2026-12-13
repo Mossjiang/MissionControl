@@ -1,0 +1,32 @@
+# Sandbox copy of the standard template.
+#
+# Same shape as templates/standard.yaml, but with tight per-attempt limits so a
+# local demo run cannot spend much before a human limit gate opens.  The
+# bootstrap script copies this file over the generated sandbox templates
+# directory; the product templates are never modified.
+name: standard
+sensitivity: standard
+internal_only: false
+orchestrator:
+  profile: claude-external
+  model: ANTHROPIC_MODEL
+stages:
+  plan:
+    profile: claude-external
+    model: ANTHROPIC_MODEL
+    ##max_turns: 0
+    max_tool_calls: 0
+    max_budget_usd: 0
+    effort: medium
+  dev:
+    profile: claude-external
+    model: ANTHROPIC_MODEL
+    ##max_turns: 0
+    max_tool_calls: 0
+    max_budget_usd: 0
+    checkpoint_after_edits: true
+    effort: medium
+  test:
+    profile: claude-external
+    model: ANTHROPIC_MODEL
+    max_budget_usd: 0

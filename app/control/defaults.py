@@ -57,12 +57,16 @@ def build_default_controller(
             transition_allowlist=allowlist,
         )
 
+    templates_dir = Path(
+        os.environ.get("TEMPLATES_DIR", str(ROOT / "templates"))
+    ).expanduser().resolve()
+
     return JiraRunController(
         registry=registry,
         projects_path=projects_path,
         runs_root=runs_root,
         event_store=store,
         jira_factory=jira_factory,
-        templates_dir=ROOT / "templates",
+        templates_dir=templates_dir,
         transition_name=os.environ.get("JIRA_TRANSITION_NAME", "Resolve Issue"),
     )

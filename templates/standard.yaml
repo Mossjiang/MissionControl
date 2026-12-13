@@ -1,24 +1,33 @@
-# Standard template: per-stage models can mix external and internal.
+# Standard template: Claude Code uses the external Anthropic-compatible
+# endpoint.  Connection details come from the claude-external profile.
+# Stage limit semantics:
+# - max_turns: 0 disables the turn cap; omit the key for the same effect.
+# - max_tool_calls: 0 disables the tool-call cap.
+# - max_budget_usd: 0 disables the Claude Code USD budget cap.
 name: standard
 sensitivity: standard
 internal_only: false
 orchestrator:
-  provider: deepseek
-  model: deepseek-chat
-  internal: false
+  profile: claude-external
+  model: ANTHROPIC_MODEL
 stages:
   plan:
-    agent: claude-code
-    provider: anthropic
-    model: claude-sonnet
-    internal: false
+    profile: claude-external
+    model: ANTHROPIC_MODEL
+    max_tool_calls: 0
+    max_budget_usd: 0
+    effort: medium
   dev:
-    agent: dsh
-    provider: automodel
-    model: Qwen/Qwen3.8-Flash-Next
-    internal: true
+    profile: claude-external
+    model: ANTHROPIC_MODEL
+    # A USD cap alone lets the agent explore until the attempt is
+    # unrecoverable.  Stop by tool count and make commit+manifest the
+    # checkpoint that happens before any optional verification.
+    # max_turns: 0  # omitted: no turn cap
+    max_tool_calls: 0
+    max_budget_usd: 0
+    checkpoint_after_edits: true
+    effort: medium
   test:
-    agent: claude-code
-    provider: anthropic
-    model: claude-haiku
-    internal: false
+    profile: claude-external
+    model: ANTHROPIC_MODEL

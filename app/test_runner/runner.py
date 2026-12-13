@@ -23,6 +23,7 @@ class CheckResult:
     skip_reason: str | None = None
     detail: str | None = None
     log_path: str | None = None
+    failure_class: str | None = None
 
 
 @dataclass(frozen=True)
@@ -52,13 +53,14 @@ class TestReport:
             f"- blocked: {self.blocked}",
             f"- reason: {self.reason}",
             "",
-            "| Component | Phase | Check | Status | Required | Duration (ms) |",
-            "|---|---|---|---|---|---|",
+            "| Component | Phase | Check | Status | Required | Duration (ms) | Failure |",
+            "|---|---|---|---|---|---|---|",
         ]
         for check in self.checks:
             lines.append(
                 f"| {check.component} | {check.phase} | {check.name} | "
-                f"{check.status} | {check.required} | {check.duration_ms} |"
+                f"{check.status} | {check.required} | {check.duration_ms} | "
+                f"{check.failure_class or ''} |"
             )
         return "\n".join(lines) + "\n"
 
@@ -170,13 +172,20 @@ class TestRunner:
         status: CheckStatus = (
             "passed" if command_result.status == "success" else "failed"
         )
+        detail = None if status == "passed" else command_result.status
+        failure_class = None
+        if status == "failed":
+            failure_class, detail = _classify_failure(
+                command_result, default_detail=detail or "failed"
+            )
         return self._result(
             check,
             component_name,
             status=status,
             exit_code=command_result.exit_code,
             duration_ms=command_result.duration_ms,
-            detail=None if status == "passed" else command_result.status,
+            detail=detail,
+            failure_class=failure_class,
             log_path=str(log_path),
         )
 
@@ -190,6 +199,7 @@ class TestRunner:
         duration_ms: int,
         skip_reason: str | None = None,
         detail: str | None = None,
+        failure_class: str | None = None,
         log_path: str | None = None,
     ) -> CheckResult:
         return CheckResult(
@@ -203,4 +213,41 @@ class TestRunner:
             skip_reason=skip_reason,
             detail=detail,
             log_path=log_path,
+            failure_class=failure_class,
         )
+
+
+def _first_line(text: str) -> str:
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped[:500]
+    return ""
+
+
+def _classify_failure(
+    command_result, *, default_detail: str
+) -> tuple[str | None, str]:
+    """Classify a failed build/test check without hiding the raw status.
+
+    A missing MSBuild/toolchain must read as a structured ``tool_missing``
+    failure.  The agent already was told not to hunt for an alternative
+    compiler; the test runner reports the environment problem instead.
+    """
+    stderr = command_result.stderr or ""
+    stdout = command_result.stdout or ""
+    combined = f"{stderr}\n{stdout}".lower()
+    markers = (
+        "command not found",
+        "is not recognized as the name of a cmdlet",
+        "is not recognized as an internal or external command",
+        "不是内部或外部命令",
+        "无法将",
+        "找不到",
+    )
+    if command_result.exit_code == 127 or any(
+        marker in combined for marker in markers
+    ):
+        first = _first_line(stderr) or _first_line(stdout) or "command not found"
+        return "tool_missing", f"tool_missing: {first}"
+    return None, default_detail

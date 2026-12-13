@@ -79,6 +79,55 @@ class TestMatrixConfig(BaseModel):
     include_dependents: bool = False
 
 
+class CodeSearchConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    top_k: int = Field(default=10, ge=1, le=50)
+    max_snippet_lines: int = Field(default=30, ge=5, le=200)
+    max_chars: int = Field(default=12000, ge=1000, le=50000)
+    timeout_sec: int = Field(default=20, ge=1, le=120)
+    # Optional extra queries. {ticket} and {summary} are substituted.
+    queries: list[str] = Field(default_factory=list)
+    # Semble indexes a source-only mirror on the local filesystem instead of
+    # stat-ing /mnt/d on every call.
+    mirror: bool = True
+    mirror_extensions: list[str] = Field(
+        default_factory=lambda: [
+            ".cs",
+            ".cshtml",
+            ".py",
+            ".java",
+            ".go",
+            ".rs",
+            ".ts",
+            ".tsx",
+            ".js",
+            ".jsx",
+            ".vue",
+            ".rb",
+            ".php",
+        ]
+    )
+    mirror_exclude_dirs: list[str] = Field(
+        default_factory=lambda: [
+            ".git",
+            ".nuget",
+            "packages",
+            "node_modules",
+            "bin",
+            "obj",
+            "dist",
+            "build",
+            ".vs",
+            "TestResults",
+            "Scripts",
+            "App_Data",
+            "App_Log",
+        ]
+    )
+
+
 class ProjectConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -92,6 +141,7 @@ class ProjectConfig(BaseModel):
     toolchain: dict[str, str] = Field(default_factory=dict)
     components: dict[str, ComponentConfig] = Field(min_length=1)
     test_matrix: TestMatrixConfig = Field(default_factory=TestMatrixConfig)
+    code_search: CodeSearchConfig = Field(default_factory=CodeSearchConfig)
     sensitive_labels: list[str] = Field(default_factory=lambda: ["security", "internal-only"])
     default_template: str = "standard"
     agents: list[str] = Field(default_factory=lambda: ["claude-code", "dsh"])

@@ -1,4 +1,5 @@
 import type { RunEvent, RunSummary } from './api';
+import { stageLabel } from './labels';
 
 export type GraphAction =
   | { kind: 'scroll'; target: string }
@@ -73,6 +74,40 @@ function escapeText(value: string): string {
 
 function escapeLabel(value: string): string {
   return value.split('<br/>').map(escapeText).join('<br/>');
+}
+
+const ACTION_LABELS: Record<string, string> = {
+  approve: '批准',
+  reject: '拒绝',
+  retry: '重试',
+  abort: '终止',
+  pending: '待处理',
+  blocked: '阻塞',
+};
+
+const GATE_LABELS: Record<string, string> = {
+  plan: '计划闸门',
+  limit: '限额闸门',
+  retry: '重试闸门',
+};
+
+const EDGE_LABELS: Record<string, string> = {
+  approve: '批准',
+  reject: '拒绝',
+  retry: '重试',
+  abort: '终止',
+};
+
+function actionLabel(value: string): string {
+  return ACTION_LABELS[value] ?? value;
+}
+
+function gateLabel(value: string): string {
+  return GATE_LABELS[value] ?? value;
+}
+
+function edgeDisplayLabel(value: string): string {
+  return EDGE_LABELS[value] ?? value;
 }
 
 function latest(
@@ -164,11 +199,11 @@ function collectGates(events: RunEvent[]): GateRecord[] {
 function attemptLabel(attempt: AttemptRecord): string {
   const lines = [attempt.id];
   if (attempt.accepted === null) {
-    lines.push('running');
+    lines.push('执行中');
   } else if (attempt.accepted) {
-    lines.push('accepted');
+    lines.push('已接受');
   } else {
-    lines.push('FAIL');
+    lines.push('失败');
   }
   if (attempt.stage === 'dev' && attempt.commit) {
     lines.push(attempt.commit.slice(0, 7));
@@ -176,7 +211,7 @@ function attemptLabel(attempt: AttemptRecord): string {
   if (attempt.reason) {
     lines.push(short(attempt.reason, 52));
   } else if (attempt.planChars) {
-    lines.push(`${attempt.planChars} chars`);
+    lines.push(`${attempt.planChars} 字符`);
   }
   return lines.join('<br/>');
 }
@@ -221,17 +256,17 @@ export function buildRunGraph(
   };
   const scroll = (target: string): GraphAction => ({ kind: 'scroll', target });
 
-  addNode('N_START', 'START', 'terminal', 'ok', scroll('#run-top'));
+  addNode('N_START', '开始', 'terminal', 'ok', scroll('#run-top'));
   const projectEvent = latest(events, 'project_resolved');
   const routeEvent = latest(events, 'routing_resolved');
   const failureEvent =
     latest(events, 'session_failed') ?? latest(events, 'action_failed');
   if (!projectEvent && !events.some((event) => event.type === 'attempt_finished')) {
     if (failureEvent) {
-      const reason = text(failureEvent.payload.reason) || 'blocked';
+      const reason = text(failureEvent.payload.reason) || '阻塞';
       addNode(
         'N_BLOCKED',
-        `blocked<br/>${short(reason, 56)}`,
+        `阻塞<br/>${short(reason, 56)}`,
         'terminal',
         'fail',
         scroll('#run-top'),
@@ -248,7 +283,7 @@ export function buildRunGraph(
     }
     addNode(
       'N_WAITING',
-      'waiting for run events',
+      '等待运行事件',
       'stage',
       'pending',
     );
@@ -268,7 +303,7 @@ export function buildRunGraph(
     const ticket = text(projectEvent.payload.summary) || runId;
     addNode(
       'N_INGEST',
-      `ingest<br/>${short(ticket, 48)}`,
+      `读取工单<br/>${short(ticket, 48)}`,
       'stage',
       'ok',
       scroll('#run-top'),
@@ -281,7 +316,7 @@ export function buildRunGraph(
     const internal = routeEvent.payload.all_internal === true;
     addNode(
       'N_ROUTE',
-      `route<br/>${template}${internal ? ' · internal only' : ''}`,
+      `路由<br/>${template}${internal ? ' · 仅内部' : ''}`,
       'stage',
       'ok',
       scroll('#run-top'),
@@ -354,7 +389,8 @@ export function buildRunGraph(
 
   const addGateNode = (gate: GateRecord): string => {
     const action = gate.action ?? 'pending';
-    const suffix = gate.inferred ? ` · ${action} (inferred)` : ` · ${action}`;
+    const gateTitle = gateLabel(gate.gate);
+    const actionText = `${actionLabel(action)}${gate.inferred ? '（推断）' : ''}`;
     const status: GraphNode['status'] =
       action === 'reject' || action === 'abort' || action === 'blocked'
         ? 'fail'
@@ -363,7 +399,9 @@ export function buildRunGraph(
           : gate.inferred
             ? 'inferred'
             : 'ok';
-    const label = `${gate.gate === 'plan' ? 'gate_plan' : 'gate_retry'}<br/>${gate.stage ?? ''}${suffix}`;
+    const label = `${gateTitle}<br/>${
+      gate.stage ? stageLabel(gate.stage) : ''
+    } · ${actionText}`;
     addNode(
       `N_${gate.id}`,
       label,
@@ -376,7 +414,7 @@ export function buildRunGraph(
   };
 
   // Plan
-  addStage('N_PLAN', 'plan', 'ok', '#plan');
+  addStage('N_PLAN', '计划', 'ok', '#plan');
   if (previous !== 'N_PLAN') addEdge(previous, 'N_PLAN');
   let planLast: string | null = null;
   planAttempts.forEach((attempt, index) => {
@@ -452,7 +490,7 @@ export function buildRunGraph(
       const retryNode = addGateNode(gate);
       addEdge(planLast ?? 'N_PLAN', retryNode);
       if (gate.action === 'blocked') {
-        addNode('N_BLOCKED', 'blocked', 'terminal', 'fail', scroll('#run-top'));
+        addNode('N_BLOCKED', '阻塞', 'terminal', 'fail', scroll('#run-top'));
         addEdge(retryNode, 'N_BLOCKED');
         blocked = true;
       }
@@ -465,7 +503,7 @@ export function buildRunGraph(
     if (action === 'approve' || action === 'retry') {
       // continue to dev below
     } else if (action === 'reject' || action === 'abort') {
-      addNode('N_BLOCKED', 'blocked', 'terminal', 'fail', scroll('#run-top'));
+      addNode('N_BLOCKED', '阻塞', 'terminal', 'fail', scroll('#run-top'));
       addEdge(gateNode, 'N_BLOCKED');
       blocked = true;
     }
@@ -483,7 +521,7 @@ export function buildRunGraph(
   if (!blocked && (planApproved || devAttempts.length > 0 || summary.stage === 'dev')) {
     addStage(
       'N_DEV',
-      'dev',
+      '开发',
       summary.stage === 'dev' && summary.status !== 'done' ? 'active' : 'ok',
       '#dev-diff',
     );
@@ -524,7 +562,7 @@ export function buildRunGraph(
         entry = retryNode;
         break;
       }
-      addNode('N_BLOCKED', 'blocked', 'terminal', 'fail', scroll('#run-top'));
+      addNode('N_BLOCKED', '阻塞', 'terminal', 'fail', scroll('#run-top'));
       addEdge(retryNode, 'N_BLOCKED');
       blocked = true;
       break;
@@ -534,7 +572,7 @@ export function buildRunGraph(
   if (!blocked && (devLast || testAttempts.length > 0 || summary.stage === 'test')) {
     addStage(
       'N_TEST',
-      'test',
+      '测试',
       summary.stage === 'test' && summary.status !== 'done' ? 'active' : 'ok',
       '#test-report',
     );
@@ -574,7 +612,7 @@ export function buildRunGraph(
         entry = retryNode;
         break;
       }
-      addNode('N_BLOCKED', 'blocked', 'terminal', 'fail', scroll('#run-top'));
+      addNode('N_BLOCKED', '阻塞', 'terminal', 'fail', scroll('#run-top'));
       addEdge(retryNode, 'N_BLOCKED');
       blocked = true;
       break;
@@ -587,10 +625,10 @@ export function buildRunGraph(
     const transition = result.transition as Record<string, unknown> | undefined;
     const transitionObject = transition?.transition as Record<string, unknown> | undefined;
     const transitionName =
-      text(transitionObject?.name) || text(result.status) || 'jira_sync';
+      text(transitionObject?.name) || text(result.status) || 'Jira 回写';
     addNode(
       'N_JIRA',
-      `jira_sync<br/>comment ${text(result.comment_id) || '—'}<br/>${transitionName}`,
+      `Jira 回写<br/>评论 ${text(result.comment_id) || '—'}<br/>${transitionName}`,
       'stage',
       'ok',
       scroll('#jira-sync'),
@@ -602,7 +640,7 @@ export function buildRunGraph(
   if (!blocked && retroEvent) {
     addNode(
       'N_RETRO',
-      `retrospect<br/>knowledge ${String(retroEvent.payload.knowledge_count ?? 0)}`,
+      `复盘<br/>知识 ${String(retroEvent.payload.knowledge_count ?? 0)}`,
       'stage',
       'ok',
       scroll('#evaluation'),
@@ -616,10 +654,10 @@ export function buildRunGraph(
       const reason =
         text(sessionFailed?.payload.reason) ||
         text(actionFailed?.payload.reason) ||
-        'blocked';
+        '阻塞';
       addNode(
         'N_BLOCKED',
-        `blocked<br/>${short(reason, 56)}`,
+        `阻塞<br/>${short(reason, 56)}`,
         'terminal',
         'fail',
         scroll('#run-top'),
@@ -627,7 +665,7 @@ export function buildRunGraph(
       if (finalNode) addEdge(finalNode, 'N_BLOCKED');
     }
   } else if (summary.status === 'done') {
-    addNode('N_DONE', 'done', 'terminal', 'ok', scroll('#run-top'));
+    addNode('N_DONE', '完成', 'terminal', 'ok', scroll('#run-top'));
     if (finalNode) addEdge(finalNode, 'N_DONE');
     else addEdge('N_START', 'N_DONE');
   }
@@ -656,7 +694,9 @@ function renderSource(nodes: GraphNode[], edges: GraphEdge[]): string {
   }
   for (const edge of edges) {
     const arrow = edge.dashed ? '-.->' : '-->';
-    const label = edge.label ? `|${escapeText(edge.label)}|` : '';
+    const label = edge.label
+      ? `|${escapeText(edgeDisplayLabel(edge.label))}|`
+      : '';
     lines.push(`  ${edge.from} ${arrow}${label} ${edge.to}`);
   }
   lines.push(

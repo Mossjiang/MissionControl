@@ -21,6 +21,16 @@ STANDARD_ISSUE = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _connection_env(monkeypatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_MODEL", "test-model")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://external.example/v1")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "external-test-token")
+    monkeypatch.setenv("INTERNAL_ANTHROPIC_MODEL", "internal-test-model")
+    monkeypatch.setenv("INTERNAL_ANTHROPIC_BASE_URL", "https://internal.example/v1")
+    monkeypatch.setenv("INTERNAL_ANTHROPIC_AUTH_TOKEN", "internal-test-token")
+
+
 @pytest.fixture()
 def standard_decision() -> dict:
     templates = load_templates(TEMPLATES)
@@ -74,16 +84,54 @@ def test_build_invocation_includes_config_and_limits(
     assert "--allowedTools" in command
     assert "--max-budget-usd" in command
     assert "--permission-mode" in command
-    assert invocation.env == {}
+    assert invocation.env == {
+        "ANTHROPIC_BASE_URL": "https://external.example/v1",
+        "ANTHROPIC_AUTH_TOKEN": "external-test-token",
+    }
 
 
-def test_build_invocation_rejects_agent_mismatch(
-    secure_decision: dict, tmp_path: Path
+def test_build_invocation_resumes_session(
+    standard_decision: dict, tmp_path: Path
 ) -> None:
+    invocation = ClaudeAdapter().build_invocation(
+        standard_decision,
+        "plan",
+        tmp_path,
+        resume_session_id="session-9",
+        extra_dirs=[tmp_path / "old-artifacts"],
+    )
+
+    assert "--resume" in invocation.command
+    assert invocation.command[invocation.command.index("--resume") + 1] == "session-9"
+    assert str((tmp_path / "old-artifacts").resolve()) in invocation.command
+
+
+def test_zero_budget_omits_budget_flag(
+    standard_decision: dict, tmp_path: Path
+) -> None:
+    invocation = ClaudeAdapter().build_invocation(
+        standard_decision, "plan", tmp_path, max_budget_usd=0
+    )
+
+    assert "--max-budget-usd" not in invocation.command
+
+
+def test_build_invocation_rejects_agent_mismatch(tmp_path: Path) -> None:
     adapter = ClaudeAdapter()
+    decision = {
+        "stages": {
+            "dev": {
+                "agent": "dsh",
+                "provider": "automodel",
+                "model": "dsh-model",
+                "internal": True,
+            }
+        },
+        "orchestrator": {},
+    }
 
     with pytest.raises(Exception, match="dsh"):
-        adapter.build_invocation(secure_decision, "dev", tmp_path)
+        adapter.build_invocation(decision, "dev", tmp_path)
 
 
 def test_parse_stream_normalizes_events() -> None:

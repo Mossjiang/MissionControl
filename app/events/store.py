@@ -193,7 +193,12 @@ class EventBus:
             async with condition:
                 if self.store.list_events(run_id, after_seq=last_seq):
                     continue
-                await condition.wait()
+                try:
+                    # Runtime/controller writes go straight to EventStore, so
+                    # wake periodically as well as on explicit bus appends.
+                    await asyncio.wait_for(condition.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
 
 
 def format_sse(event: Event) -> str:

@@ -16,6 +16,8 @@ class State(TypedDict, total=False):
     last_accepted_commit: str
     plan_override: str
     dev_override: str
+    template_override: str
+    stage_overrides: dict[str, Any]
     routing: dict[str, Any]
     plan: dict[str, Any]
     approval: dict[str, Any]
@@ -27,6 +29,9 @@ class State(TypedDict, total=False):
     screenshots: list[dict[str, Any]]
     pending_retry: dict[str, Any]
     retry_decision: dict[str, Any]
+    pending_limit: dict[str, Any]
+    limit_decision: dict[str, Any]
+    stopped: bool
     status: str
 
 
@@ -49,6 +54,10 @@ def _accepted(state: State, key: str) -> bool:
 
 
 def _after_plan(state: State) -> str:
+    if state.get("stopped"):
+        return "blocked"
+    if state.get("pending_limit"):
+        return "gate_limit"
     return "gate_plan" if _accepted(state, "plan") else "gate_retry"
 
 
@@ -59,11 +68,29 @@ def _after_plan_gate(state: State) -> str:
 
 
 def _after_dev(state: State) -> str:
+    if state.get("stopped"):
+        return "blocked"
+    if state.get("pending_limit"):
+        return "gate_limit"
     return "test" if _accepted(state, "dev") else "gate_retry"
 
 
 def _after_test(state: State) -> str:
+    if state.get("stopped"):
+        return "blocked"
+    if state.get("pending_limit"):
+        return "gate_limit"
     return "jira_sync" if _accepted(state, "test") else "gate_retry"
+
+
+def _after_limit(state: State) -> str:
+    decision = state.get("limit_decision") or {}
+    action = decision.get("action") if isinstance(decision, dict) else None
+    if action not in ("continue", "restart-summary"):
+        return "blocked"
+    pending = state.get("pending_limit") or {}
+    stage = pending.get("stage")
+    return stage if stage in ("plan", "dev", "test") else "blocked"
 
 
 def _after_retry(state: State) -> str:
@@ -71,7 +98,11 @@ def _after_retry(state: State) -> str:
     action = decision.get("action") if isinstance(decision, dict) else None
     if action != "retry":
         return "blocked"
-    stage = (state.get("pending_retry") or {}).get("stage")
+    pending = state.get("pending_retry") or {}
+    stage = pending.get("stage")
+    mode = decision.get("mode") or pending.get("default_mode")
+    if stage == "test" and mode == "fix-in-dev":
+        return "dev"
     return stage if stage in ("plan", "dev", "test") else "blocked"
 
 
@@ -91,6 +122,32 @@ def _gate_plan(state: State) -> dict[str, Any]:
     }
 
 
+def _gate_limit(state: State) -> dict[str, Any]:
+    pending = state.get("pending_limit") or {}
+    decision = interrupt(
+        {
+            "gate": "limit",
+            "stage": pending.get("stage"),
+            "reason": pending.get("reason"),
+            "attempt_id": pending.get("attempt_id"),
+            "limit_kind": pending.get("limit_kind"),
+            "turns": pending.get("turns"),
+            "tool_calls": pending.get("tool_calls"),
+            "cost_usd": pending.get("cost_usd"),
+            "cumulative_cost_usd": pending.get("cumulative_cost_usd"),
+            "session_id": pending.get("session_id"),
+            "resumable": pending.get("resumable"),
+            "can_continue": pending.get("can_continue"),
+            "can_restart": pending.get("can_restart"),
+            "next_limits": pending.get("next_limits") or {},
+            "summary_ref": pending.get("summary_ref"),
+            "summary_preview": pending.get("summary_preview"),
+            "options": ["continue", "restart-summary", "abort"],
+        }
+    )
+    return {"limit_decision": decision}
+
+
 def _gate_retry(state: State) -> dict[str, Any]:
     pending = state.get("pending_retry") or {}
     decision = interrupt(
@@ -99,6 +156,12 @@ def _gate_retry(state: State) -> dict[str, Any]:
             "stage": pending.get("stage"),
             "reason": pending.get("reason"),
             "attempt_id": pending.get("attempt_id"),
+            "diff_summary": pending.get("diff_summary"),
+            "failure_summary": pending.get("failure_summary"),
+            "failed_checks": pending.get("failed_checks") or [],
+            "report_ref": pending.get("report_ref"),
+            "retry_modes": pending.get("retry_modes") or ["restart-clean"],
+            "default_mode": pending.get("default_mode") or "restart-clean",
             "options": ["retry", "abort"],
         }
     )
@@ -124,6 +187,7 @@ def build_graph(deps: GraphDeps, checkpointer):
     graph.add_node("jira_sync", deps.jira_sync)
     graph.add_node("retrospect", deps.retrospect)
     graph.add_node("gate_retry", _gate_retry)
+    graph.add_node("gate_limit", _gate_limit)
     graph.add_node("blocked", _blocked)
     graph.add_node("finish", _finish)
 
@@ -133,7 +197,12 @@ def build_graph(deps: GraphDeps, checkpointer):
     graph.add_conditional_edges(
         "plan",
         _after_plan,
-        {"gate_plan": "gate_plan", "gate_retry": "gate_retry"},
+        {
+            "gate_plan": "gate_plan",
+            "gate_retry": "gate_retry",
+            "gate_limit": "gate_limit",
+            "blocked": "blocked",
+        },
     )
     graph.add_conditional_edges(
         "gate_plan",
@@ -143,18 +212,33 @@ def build_graph(deps: GraphDeps, checkpointer):
     graph.add_conditional_edges(
         "dev",
         _after_dev,
-        {"test": "test", "gate_retry": "gate_retry"},
+        {
+            "test": "test",
+            "gate_retry": "gate_retry",
+            "gate_limit": "gate_limit",
+            "blocked": "blocked",
+        },
     )
     graph.add_conditional_edges(
         "test",
         _after_test,
-        {"jira_sync": "jira_sync", "gate_retry": "gate_retry"},
+        {
+            "jira_sync": "jira_sync",
+            "gate_retry": "gate_retry",
+            "gate_limit": "gate_limit",
+            "blocked": "blocked",
+        },
     )
     graph.add_edge("jira_sync", "retrospect")
     graph.add_edge("retrospect", "finish")
     graph.add_conditional_edges(
         "gate_retry",
         _after_retry,
+        {"plan": "plan", "dev": "dev", "test": "test", "blocked": "blocked"},
+    )
+    graph.add_conditional_edges(
+        "gate_limit",
+        _after_limit,
         {"plan": "plan", "dev": "dev", "test": "test", "blocked": "blocked"},
     )
     graph.add_edge("blocked", END)

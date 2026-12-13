@@ -1,0 +1,22 @@
+{
+  "DEMO-104": {
+    "key": "DEMO-104",
+    "summary": "前端优化",
+    "description": "1.任务按项目分组展示 2.文字可替换中文则均替换为中文 3.前端整体内化 4.应用名称展示从Jira Mission Control 变为Task Mission Control",
+    "labels": [],
+    "project": {"key": "DEMO", "name": "Demo Project"},
+    "status": "Open",
+    "issue_type": "Task",
+    "components": []
+  },
+  "SELF-104": {
+    "key": "SELF-104",
+    "summary": "前端优化（JMC_SELF）",
+    "description": "1.任务按项目分组展示 2.文字可替换中文则均替换为中文 3.前端整体内化 4.应用名称展示从Jira Mission Control 变为Task Mission Control",
+    "labels": [],
+    "project": {"key": "SELF", "name": "JMC Self"},
+    "status": "Open",
+    "issue_type": "Task",
+    "components": []
+  }
+}

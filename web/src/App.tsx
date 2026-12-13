@@ -18,10 +18,10 @@ import Sessions from './pages/Sessions';
 const queryClient = new QueryClient();
 
 const navItems = [
-  { to: '/', label: 'Board', icon: LayoutDashboard, end: true },
-  { to: '/sessions', label: 'Sessions', icon: MessagesSquare },
-  { to: '/knowledge', label: 'Knowledge', icon: BookOpen },
-  { to: '/evaluation', label: 'Evaluation', icon: ChartNoAxesCombined },
+  { to: '/', label: '看板', icon: LayoutDashboard, end: true },
+  { to: '/sessions', label: '任务', icon: MessagesSquare },
+  { to: '/knowledge', label: '知识库', icon: BookOpen },
+  { to: '/evaluation', label: '评估', icon: ChartNoAxesCombined },
 ];
 
 export default function App() {
@@ -36,9 +36,9 @@ export default function App() {
               </div>
               <div>
                 <div className="text-sm font-semibold leading-tight">
-                  Jira Mission Control
+                  Task Mission Control
                 </div>
-                <div className="text-[11px] text-[var(--muted)]">local pilot</div>
+                <div className="text-[11px] text-[var(--muted)]">本地试点</div>
               </div>
             </div>
             <nav className="space-y-1">
@@ -61,9 +61,9 @@ export default function App() {
               ))}
             </nav>
             <div className="mt-auto px-2 text-[11px] leading-5 text-[var(--muted)]">
-              Board → Run → Chat
+              看板 → 运行 → 对话
               <br />
-              human gates stay human.
+              人工闸门始终由人决定。
             </div>
           </aside>
           <main className="min-w-0 flex-1 px-6 py-5">

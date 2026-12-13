@@ -1,0 +1,31 @@
+# Sandbox template for JMC_SELF: optimizing Jira Mission Control itself.
+#
+# The JMC repository is much larger than the demo repo, so the plan/dev limits
+# are looser than sandbox/templates/standard.yaml.  They are still per-attempt
+# ceilings: hitting one opens a limit gate instead of silently retrying.
+name: sandbox-self
+sensitivity: standard
+internal_only: false
+orchestrator:
+  profile: claude-external
+  model: ANTHROPIC_MODEL
+stages:
+  plan:
+    profile: claude-external
+    model: ANTHROPIC_MODEL
+    max_turns: 20
+    max_tool_calls: 50
+    max_budget_usd: 1.50
+    effort: medium
+  dev:
+    profile: claude-external
+    model: ANTHROPIC_MODEL
+    max_turns: 30
+    max_tool_calls: 70
+    max_budget_usd: 2.50
+    checkpoint_after_edits: true
+    effort: medium
+  test:
+    profile: claude-external
+    model: ANTHROPIC_MODEL
+    max_budget_usd: 0

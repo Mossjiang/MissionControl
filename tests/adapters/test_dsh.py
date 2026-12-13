@@ -11,24 +11,34 @@ ROOT = Path(__file__).resolve().parents[2]
 TEMPLATES = ROOT / "templates"
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "dsh_events.jsonl"
 
-SECURE_ISSUE = {
-    "key": "SEC-101",
-    "fields": {"project": {"key": "SEC"}, "labels": ["security"], "components": []},
-}
-
 STANDARD_ISSUE = {
     "key": "DEMO-201",
     "fields": {"project": {"key": "DEMO"}, "labels": [], "components": []},
 }
 
 
+@pytest.fixture(autouse=True)
+def _connection_env(monkeypatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_MODEL", "test-model")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://external.example/v1")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "external-test-token")
+    monkeypatch.setenv("INTERNAL_ANTHROPIC_MODEL", "internal-test-model")
+    monkeypatch.setenv("INTERNAL_ANTHROPIC_BASE_URL", "https://internal.example/v1")
+    monkeypatch.setenv("INTERNAL_ANTHROPIC_AUTH_TOKEN", "internal-test-token")
+
+
 @pytest.fixture()
 def decision() -> dict:
-    return resolve(
-        SECURE_ISSUE,
-        load_templates(TEMPLATES),
-        load_policy(TEMPLATES / "routing-policy.yaml"),
-    )
+    entry = {
+        "agent": "dsh",
+        "provider": "automodel",
+        "model": "Qwen/Qwen3.8-Flash-Next",
+        "internal": True,
+    }
+    return {
+        "stages": {"plan": entry, "dev": dict(entry), "test": dict(entry)},
+        "orchestrator": dict(entry),
+    }
 
 
 @pytest.fixture()

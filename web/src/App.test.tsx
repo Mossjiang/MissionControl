@@ -7,8 +7,9 @@ test('renders the mission control shell', () => {
 
   render(<App />);
 
-  expect(screen.getByText('Jira Mission Control')).toBeInTheDocument();
-  expect(screen.getByRole('link', { name: /Board/ })).toBeInTheDocument();
-  expect(screen.getByRole('link', { name: /Sessions/ })).toBeInTheDocument();
-  expect(screen.getByRole('link', { name: /Knowledge/ })).toBeInTheDocument();
+  expect(screen.getByText('Task Mission Control')).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: /看板/ })).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: /任务/ })).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: /知识库/ })).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: /评估/ })).toBeInTheDocument();
 });

@@ -1,26 +1,22 @@
 # Security template: every entry (including the orchestrator) must be internal.
-# All stages use dsh + the internal automodel gateway so the pilot does not
-# depend on an external Anthropic-compatible endpoint.
+# Claude Code is pointed at the internal Anthropic-compatible endpoint through
+# the claude-internal profile; missing endpoint credentials fail closed.
 name: security
 sensitivity: internal-only
 internal_only: true
 orchestrator:
-  provider: automodel
-  model: Qwen/Qwen3.8-Flash-Next
-  internal: true
+  profile: claude-internal
+  model: INTERNAL_ANTHROPIC_MODEL
 stages:
   plan:
-    agent: dsh
-    provider: automodel
-    model: Qwen/Qwen3.8-Flash-Next
-    internal: true
+    profile: claude-internal
+    model: INTERNAL_ANTHROPIC_MODEL
   dev:
-    agent: dsh
-    provider: automodel
-    model: Qwen/Qwen3.8-Flash-Next
-    internal: true
+    profile: claude-internal
+    model: INTERNAL_ANTHROPIC_MODEL
+    max_turns: 60
+    max_tool_calls: 40
+    checkpoint_after_edits: true
   test:
-    agent: dsh
-    provider: automodel
-    model: Qwen/Qwen3.8-Flash-Next
-    internal: true
+    profile: claude-internal
+    model: INTERNAL_ANTHROPIC_MODEL
