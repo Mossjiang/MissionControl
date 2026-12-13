@@ -96,6 +96,20 @@ async def test_stream_yields_backlog_and_live_events(store: EventStore) -> None:
 
 
 @pytest.mark.asyncio
+async def test_stream_picks_up_direct_store_append(store: EventStore) -> None:
+    bus = EventBus(store)
+    stream = bus.stream("run-1")
+    reader = asyncio.create_task(anext(stream))
+    await asyncio.sleep(0.05)
+
+    store.append("run-1", "direct")
+
+    event = await asyncio.wait_for(reader, timeout=2.5)
+    assert event.type == "direct"
+    await stream.aclose()
+
+
+@pytest.mark.asyncio
 async def test_stream_resumes_after_last_seq(store: EventStore) -> None:
     bus = EventBus(store)
     await bus.append("run-1", "one")

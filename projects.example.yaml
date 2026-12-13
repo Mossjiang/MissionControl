@@ -22,6 +22,20 @@ projects:
     test_matrix:
       mode: affected
       fallback: all
+    # Optional local code retrieval for plan. Semble is CPU-only and never
+    # sends code to a remote service. Extra queries may use {ticket}/{summary}.
+    code_search:
+      enabled: true
+      top_k: 10
+      max_snippet_lines: 30
+      max_chars: 12000
+      # Copy selected source files to the local filesystem for fast indexing.
+      mirror: true
+      mirror_extensions: [".cs", ".java", ".py", ".ts", ".tsx"]
+      mirror_exclude_dirs: ["bin", "obj", "node_modules", "dist", "build"]
+      queries:
+        - "{summary} {ticket}"
+        - "main entry point API controller service model"
     sensitive_labels: ["security", "internal-only"]
     default_template: standard
     agents: [claude-code, dsh]

@@ -35,11 +35,25 @@ def _decision_message(action: str, decision: dict | None) -> str:
     if action == "retry":
         mode = (decision or {}).get("mode")
         return f"人工要求重试（{mode}）。" if mode else "人工要求重试。"
+    if action == "limit-continue":
+        return "人工选择继续当前 agent 会话。"
+    if action == "limit-restart":
+        return "人工选择总结现有结果后重启。"
+    if action == "stop":
+        return "人工终止运行中的 run。"
     return "人工已终止 run。"
 
 
 class RunAction(BaseModel):
-    action: Literal["approve", "reject", "retry", "abort"]
+    action: Literal[
+        "approve",
+        "reject",
+        "retry",
+        "abort",
+        "stop",
+        "limit-continue",
+        "limit-restart",
+    ]
     decision: dict | None = None
 
 
@@ -60,6 +74,12 @@ async def run_action(
             await context.controller.reject(run_id)
         elif body.action == "retry":
             await context.controller.retry(run_id, body.decision)
+        elif body.action == "limit-continue":
+            await context.controller.limit_continue(run_id, body.decision)
+        elif body.action == "limit-restart":
+            await context.controller.limit_restart(run_id, body.decision)
+        elif body.action == "stop":
+            await context.controller.stop(run_id)
         else:
             await context.controller.abort(run_id)
     except InvalidAction as exc:

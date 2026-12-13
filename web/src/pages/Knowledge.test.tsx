@@ -44,6 +44,9 @@ test('lists proposed knowledge and accepts an entry', async () => {
   expect(
     await screen.findByText(/修改入库单后必须构建 DemoApp.Web/),
   ).toBeInTheDocument();
+  expect(screen.getByText(/置信度 0.50/)).toBeInTheDocument();
+  expect(screen.getByText('来源')).toBeInTheDocument();
+  expect(screen.getAllByText('待审核').length).toBeGreaterThan(0);
   fireEvent.click(screen.getByRole('button', { name: '接受' }));
 
   await waitFor(() =>

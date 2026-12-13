@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -39,6 +40,10 @@ class CommandResult:
     cache_read_input_tokens: int = 0
     output_tokens: int = 0
     tool_names: dict[str, int] = field(default_factory=dict)
+    session_id: str | None = None
+    cumulative_cost_usd: float | None = None
+    last_agent_text: str | None = None
+    last_write_content: str | None = None
 
 
 def _pwsh_quote(value: str) -> str:
@@ -114,6 +119,12 @@ def _kill_process(process: subprocess.Popen[str], windows: bool) -> None:
                 check=False,
             )
         except OSError:
+            pass
+    elif os.name == "posix":
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            return
+        except (OSError, ProcessLookupError):
             pass
     try:
         process.kill()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -12,8 +13,15 @@ from app.evaluation.scorecard import compute_scorecard
 router = APIRouter()
 
 
+class StageOverride(BaseModel):
+    agent: Literal["claude-code", "dsh"] | None = None
+    model: str | None = None
+
+
 class StartRunRequest(BaseModel):
     ticket_key: str
+    template: str | None = None
+    stage_overrides: dict[str, StageOverride] | None = None
 
 
 def get_context(request: Request) -> AppContext:
@@ -27,7 +35,18 @@ async def start_run(
     if context.controller is None:
         raise HTTPException(status_code=503, detail="run controller is not configured")
     try:
-        return await context.controller.start(body.ticket_key)
+        return await context.controller.start(
+            body.ticket_key,
+            template=body.template,
+            stage_overrides=(
+                {
+                    stage: override.model_dump(exclude_none=True)
+                    for stage, override in body.stage_overrides.items()
+                }
+                if body.stage_overrides
+                else None
+            ),
+        )
     except InvalidAction as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -12,6 +12,16 @@ import {
 
 type Filter = 'proposed' | 'accepted' | 'all';
 
+const KNOWLEDGE_STATUS_LABELS: Record<string, string> = {
+  proposed: '待审核',
+  accepted: '已接受',
+  rejected: '已拒绝',
+};
+
+const KNOWLEDGE_TYPE_LABELS: Record<string, string> = {
+  retrospect: '复盘',
+};
+
 export default function Knowledge() {
   const [filter, setFilter] = useState<Filter>('proposed');
   const queryClient = useQueryClient();
@@ -32,7 +42,7 @@ export default function Knowledge() {
   });
 
   if (isLoading) {
-    return <p className="text-sm text-[var(--muted)]">Loading knowledge…</p>;
+    return <p className="text-sm text-[var(--muted)]">正在加载知识…</p>;
   }
   if (error) {
     return <p className="text-sm text-[var(--danger)]">{(error as Error).message}</p>;
@@ -41,10 +51,10 @@ export default function Knowledge() {
   return (
     <div className="space-y-4">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">Knowledge</h1>
+        <h1 className="text-xl font-semibold tracking-tight">知识库</h1>
         <p className="text-sm text-[var(--muted)]">
-          每次 run 的复盘会生成候选知识。只有你接受（accepted）的条目会进入后续
-          plan 检索；系统不会自动改写。
+          每次任务的复盘会生成候选知识。只有你接受的条目会进入后续计划检索；
+          系统不会自动改写。
         </p>
       </div>
       <div className="flex gap-2">
@@ -69,7 +79,7 @@ export default function Knowledge() {
       {data.length === 0 ? (
         <Card>
           <CardContent className="py-8 text-sm text-[var(--muted)]">
-            没有符合条件的知识条目。跑完一次 run 后，retrospect 会在这里生成候选。
+            没有符合条件的知识条目。跑完一次任务后，复盘会在这里生成候选。
           </CardContent>
         </Card>
       ) : null}
@@ -82,8 +92,9 @@ export default function Knowledge() {
                   #{entry.id} · {entry.project_id} · {entry.ticket_key ?? '—'}
                 </CardTitle>
                 <p className="mt-1 text-[11px] text-[var(--muted)]">
-                  {entry.type} · confidence {entry.confidence.toFixed(2)} ·{' '}
-                  {new Date(entry.created_at).toLocaleString()}
+                  {KNOWLEDGE_TYPE_LABELS[entry.type] ?? entry.type} · 置信度{' '}
+                  {entry.confidence.toFixed(2)} ·{' '}
+                  {new Date(entry.created_at).toLocaleString('zh-CN')}
                 </p>
               </div>
               <Badge
@@ -95,13 +106,13 @@ export default function Knowledge() {
                       : 'warning'
                 }
               >
-                {entry.status}
+                {KNOWLEDGE_STATUS_LABELS[entry.status] ?? entry.status}
               </Badge>
             </CardHeader>
             <CardContent className="space-y-3 text-sm">
               <p className="whitespace-pre-wrap">{entry.content}</p>
               <details className="text-xs text-[var(--muted)]">
-                <summary className="cursor-pointer">Provenance</summary>
+                <summary className="cursor-pointer">来源</summary>
                 <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-[#fafaf7] p-2">
                   {JSON.stringify(entry.provenance, null, 2)}
                 </pre>

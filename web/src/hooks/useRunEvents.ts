@@ -7,10 +7,12 @@ const EVENT_TYPES = [
   'routing_resolved',
   'attempt_started',
   'attempt_finished',
+  'agent_started',
   'test_finished',
   'jira_sync',
   'retrospect',
   'knowledge_retrieved',
+  'code_search',
   'screenshots_captured',
   'screenshot_failed',
   'user_message',
@@ -19,9 +21,12 @@ const EVENT_TYPES = [
   'session_failed',
   'gate_opened',
   'gate_resolved',
+  'limit_reached',
   'review_request',
   'review_decision',
   'action_failed',
+  'run_stop_requested',
+  'run_stopped',
 ];
 
 export function useRunEvents(runId: string) {

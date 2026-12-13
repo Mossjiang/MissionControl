@@ -104,6 +104,59 @@ def invoke(db: Path, fake: FakeDeps, *, resume=None):
         return graph.invoke(Command(resume=resume), config)
 
 
+class StoppedDeps(FakeDeps):
+    def __init__(self, stage: str) -> None:
+        super().__init__()
+        self.stop_stage = stage
+
+    def _stopped(self, key: str) -> dict:
+        return {
+            key: {"accepted": True},
+            "stopped": True,
+            "status": "blocked",
+        }
+
+    def plan(self, state):
+        if self.stop_stage == "plan":
+            self.calls.append("plan")
+            return self._stopped("plan")
+        return super().plan(state)
+
+    def dev(self, state):
+        if self.stop_stage == "dev":
+            self.calls.append("dev")
+            return self._stopped("dev")
+        return super().dev(state)
+
+    def test(self, state):
+        if self.stop_stage == "test":
+            self.calls.append("test")
+            return self._stopped("test")
+        return super().test(state)
+
+
+@pytest.mark.parametrize("stage", ["plan", "dev", "test"])
+def test_stopped_stage_routes_directly_to_blocked(
+    tmp_path: Path, stage: str
+) -> None:
+    fake = StoppedDeps(stage)
+
+    result = invoke(
+        tmp_path / "cp.sqlite",
+        fake,
+        resume=None if stage == "plan" else {"approved": True},
+    )
+
+    assert result["status"] == "blocked"
+    assert not result.get("__interrupt__")
+    assert "jira_sync" not in fake.calls
+    assert "retrospect" not in fake.calls
+    if stage == "plan":
+        assert "dev" not in fake.calls
+    if stage in ("plan", "dev"):
+        assert "test" not in fake.calls
+
+
 def test_graph_stops_at_plan_gate(tmp_path: Path) -> None:
     fake = FakeDeps()
 

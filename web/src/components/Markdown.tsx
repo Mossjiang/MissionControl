@@ -7,7 +7,7 @@ import { cn } from '../lib/utils';
 export function Markdown({
   content,
   className,
-  emptyText = 'No content yet.',
+  emptyText = '暂无内容。',
 }: {
   content: string | null | undefined;
   className?: string;

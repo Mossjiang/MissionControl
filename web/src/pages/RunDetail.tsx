@@ -14,6 +14,7 @@ import {
   fetchScorecard,
   type RunEvent,
 } from '../lib/api';
+import { stageLabel, statusLabel } from '../lib/labels';
 
 const JIRA_BASE_URL = (
   import.meta.env.VITE_JIRA_BASE_URL ?? 'https://jira.example.com'
@@ -37,7 +38,7 @@ function latestEvent(events: RunEvent[], type: string): RunEvent | null {
 }
 
 function Pre({ children }: { children: string | null }) {
-  if (!children) return <p className="text-sm text-[var(--muted)]">No content yet.</p>;
+  if (!children) return <p className="text-sm text-[var(--muted)]">暂无内容。</p>;
   return (
     <div className="max-h-96 overflow-auto rounded-lg bg-[#fafaf7] p-3">
       <Markdown content={children} />
@@ -69,6 +70,8 @@ export default function RunDetail() {
       : null;
   const jiraEvent = latestEvent(events, 'jira_sync');
   const ticketEvent = latestEvent(events, 'project_resolved');
+  const stopping = data?.status === 'stopping';
+  const waitingLimit = data?.status === 'waiting_limit';
   const waitingRetry = data?.status === 'waiting_retry';
   const waitingPlan =
     data?.status === 'planned' ||
@@ -77,9 +80,9 @@ export default function RunDetail() {
       !diffSummary &&
       !waitingRetry);
 
-  if (isLoading) return <p className="text-sm text-[var(--muted)]">Loading run…</p>;
+  if (isLoading) return <p className="text-sm text-[var(--muted)]">正在加载运行…</p>;
   if (error) {
-    return <p className="text-sm text-[var(--danger)]">{(error as Error).message}</p>;
+    return <p className="text-sm text-[var(--danger)]">加载运行失败：{(error as Error).message}</p>;
   }
   if (!data) return null;
 
@@ -87,8 +90,8 @@ export default function RunDetail() {
     <div className="space-y-4">
       <div id="run-top" className="flex flex-wrap items-center gap-3">
         <h1 className="text-xl font-semibold tracking-tight">{data.run_id}</h1>
-        <Badge tone="accent">{data.status}</Badge>
-        {data.sensitive ? <Badge tone="danger">security</Badge> : null}
+        <Badge tone="accent">{statusLabel(data.status)}</Badge>
+        {data.sensitive ? <Badge tone="danger">安全</Badge> : null}
         {/^[A-Z]+-\d+/.test(data.run_id) ? (
           <a
             className="text-xs text-[var(--accent)] hover:underline"
@@ -96,17 +99,17 @@ export default function RunDetail() {
             target="_blank"
             rel="noreferrer"
           >
-            Open in Jira
+            在 Jira 中打开
           </a>
         ) : null}
         <span className="text-xs text-[var(--muted)]">
-          {connected ? 'live' : streamError ?? 'connecting'}
+          {connected ? '实时' : streamError ?? '连接中'}
         </span>
       </div>
 
       <Card id="execution-graph">
         <CardHeader>
-          <CardTitle>Execution graph</CardTitle>
+          <CardTitle>执行图</CardTitle>
         </CardHeader>
         <CardContent>
           <RunGraph events={events} summary={data} />
@@ -115,16 +118,24 @@ export default function RunDetail() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Human gate</CardTitle>
+          <CardTitle>人工闸门</CardTitle>
         </CardHeader>
         <CardContent className="space-y-2 text-sm">
-          {waitingRetry ? (
+          {stopping ? (
             <p className="text-[var(--warning)]">
-              这个 run 正在等待 retry gate。请在 Session 里处理。
+              正在停止 agent，等待进程退出并保存证据…
+            </p>
+          ) : waitingLimit ? (
+            <p className="text-[var(--warning)]">
+              这个 run 达到限额，正在等待你选择继续、总结后重启或终止。请在任务页处理。
+            </p>
+          ) : waitingRetry ? (
+            <p className="text-[var(--warning)]">
+              这个 run 正在等待重试闸门。请在任务页处理。
             </p>
           ) : waitingPlan ? (
             <p className="text-[var(--accent)]">
-              计划已就绪，等待人工审批。请在 Session 里批准或拒绝。
+              计划已就绪，等待人工审批。请在任务页批准或拒绝。
             </p>
           ) : (
             <p className="text-[var(--muted)]">
@@ -135,14 +146,14 @@ export default function RunDetail() {
             className="inline-flex h-8 items-center rounded-lg bg-[var(--accent)] px-3 text-xs font-medium text-white hover:opacity-90"
             to={`/sessions?run=${encodeURIComponent(runId)}`}
           >
-            在 Session 中处理
+            在任务中处理
           </Link>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle>Ticket</CardTitle>
+          <CardTitle>工单</CardTitle>
         </CardHeader>
         <CardContent className="space-y-2 text-sm">
           {ticketEvent?.payload.summary ? (
@@ -156,7 +167,7 @@ export default function RunDetail() {
                 </p>
               ) : null}
               <div className="flex flex-wrap gap-2 text-xs text-[var(--muted)]">
-                <span>Jira status: {String(ticketEvent.payload.ticket_status ?? '—')}</span>
+                <span>Jira 状态：{String(ticketEvent.payload.ticket_status ?? '—')}</span>
                 {Array.isArray(ticketEvent.payload.labels)
                   ? ticketEvent.payload.labels.map((label) => (
                       <Badge key={String(label)} tone="accent">
@@ -168,7 +179,7 @@ export default function RunDetail() {
             </>
           ) : (
             <p className="text-[var(--muted)]">
-              Ticket summary is recorded when a run is started from the Board.
+              从看板启动任务时会记录工单摘要。
             </p>
           )}
         </CardContent>
@@ -176,19 +187,19 @@ export default function RunDetail() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Run summary</CardTitle>
+          <CardTitle>运行摘要</CardTitle>
         </CardHeader>
         <CardContent className="grid gap-2 text-sm md:grid-cols-2">
-          <div>Stage: {data.stage ?? '—'}</div>
-          <div>Template: {data.template ?? '—'}</div>
-          <div>Attempts: {data.attempts}</div>
-          <div>Updated: {new Date(data.updated_at).toLocaleString()}</div>
+          <div>阶段：{stageLabel(data.stage)}</div>
+          <div>模板：{data.template ?? '—'}</div>
+          <div>尝试次数：{data.attempts}</div>
+          <div>更新时间：{new Date(data.updated_at).toLocaleString('zh-CN')}</div>
         </CardContent>
       </Card>
 
       <Card id="prompt">
         <CardHeader>
-          <CardTitle>Agent prompt</CardTitle>
+          <CardTitle>Agent 提示词</CardTitle>
         </CardHeader>
         <CardContent>
           <PromptPanel runId={runId} />
@@ -198,7 +209,7 @@ export default function RunDetail() {
       <div className="grid gap-4 xl:grid-cols-2">
         <Card id="plan">
           <CardHeader>
-            <CardTitle>Plan</CardTitle>
+            <CardTitle>计划</CardTitle>
           </CardHeader>
           <CardContent>
             <Pre>{planContent}</Pre>
@@ -206,7 +217,7 @@ export default function RunDetail() {
         </Card>
         <Card id="dev-diff">
           <CardHeader>
-            <CardTitle>Dev diff summary</CardTitle>
+            <CardTitle>开发差异摘要</CardTitle>
           </CardHeader>
           <CardContent>
             <Pre>{diffSummary}</Pre>
@@ -214,26 +225,26 @@ export default function RunDetail() {
         </Card>
         <Card id="test-report">
           <CardHeader>
-            <CardTitle>Test report</CardTitle>
+            <CardTitle>测试报告</CardTitle>
           </CardHeader>
           <CardContent>
             <Pre>{testReport}</Pre>
             {testEvent && testEvent.payload.accepted === false ? (
               <p className="mt-2 text-xs text-[var(--danger)]">
-                {String(testEvent.payload.reason ?? 'Test failed')}
+                {String(testEvent.payload.reason ?? '测试未通过')}
               </p>
             ) : null}
           </CardContent>
         </Card>
         <Card id="jira-sync">
           <CardHeader>
-            <CardTitle>Jira sync</CardTitle>
+            <CardTitle>Jira 回写</CardTitle>
           </CardHeader>
           <CardContent className="space-y-1 text-sm">
             {jiraEvent ? (
               <>
-                <div>Status: {String(jiraEvent.payload.status ?? '—')}</div>
-                <div>Comment: {String(jiraEvent.payload.comment_id ?? '—')}</div>
+                <div>状态：{String(jiraEvent.payload.status ?? '—')}</div>
+                <div>评论 ID：{String(jiraEvent.payload.comment_id ?? '—')}</div>
                 <pre className="overflow-auto text-xs text-[var(--muted)]">
                   {JSON.stringify(jiraEvent.payload.transition ?? {}, null, 2)}
                 </pre>
@@ -245,7 +256,7 @@ export default function RunDetail() {
                 ) : null}
               </>
             ) : (
-              <p className="text-[var(--muted)]">No Jira sync yet.</p>
+              <p className="text-[var(--muted)]">暂无 Jira 回写。</p>
             )}
           </CardContent>
         </Card>
@@ -253,55 +264,55 @@ export default function RunDetail() {
 
       <Card id="evaluation">
         <CardHeader>
-          <CardTitle>Evaluation</CardTitle>
+          <CardTitle>评估</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3 text-sm">
           {scorecard?.available ? (
             <>
               <div className="grid gap-2 md:grid-cols-4">
-                <div>Attempts: {scorecard.attempts}</div>
-                <div>Rework: {scorecard.rework}</div>
-                <div>Retries: {scorecard.retries}</div>
-                <div>Human gates: {scorecard.human_gate_resolutions}</div>
-                <div>Test: {scorecard.test_pass ? 'pass' : 'not passed'}</div>
-                <div>Knowledge refs: {scorecard.knowledge_refs}</div>
-                <div>Cost: ${scorecard.cost_usd.toFixed(4)}</div>
-                <div>Turns: {scorecard.turns}</div>
+                <div>尝试次数：{scorecard.attempts}</div>
+                <div>返工：{scorecard.rework}</div>
+                <div>重试：{scorecard.retries}</div>
+                <div>人工闸门：{scorecard.human_gate_resolutions}</div>
+                <div>测试：{scorecard.test_pass ? '通过' : '未通过'}</div>
+                <div>知识引用：{scorecard.knowledge_refs}</div>
+                <div>成本：${scorecard.cost_usd.toFixed(4)}</div>
+                <div>轮次：{scorecard.turns}</div>
                 <div>
-                  Cache read:{' '}
-                  {scorecard.cache_read_input_tokens.toLocaleString()} tokens
+                  缓存读取：{' '}
+                  {scorecard.cache_read_input_tokens.toLocaleString('zh-CN')} tokens
                 </div>
                 <div>
-                  External calls:{' '}
+                  外部调用：{' '}
                   {scorecard.zero_external_calls
-                    ? 'none'
+                    ? '无'
                     : scorecard.external_scopes.join(', ')}
                 </div>
               </div>
               <table className="w-full text-left text-xs">
                 <thead className="text-[var(--muted)]">
                   <tr>
-                    <th className="py-1">Stage</th>
-                    <th>Attempts</th>
-                    <th>Accepted</th>
-                    <th>Model</th>
-                    <th>Cost</th>
-                    <th>Turns</th>
-                    <th>Cache read</th>
-                    <th>Duration</th>
+                    <th className="py-1">阶段</th>
+                    <th>尝试</th>
+                    <th>已接受</th>
+                    <th>模型</th>
+                    <th>成本</th>
+                    <th>轮次</th>
+                    <th>缓存读取</th>
+                    <th>耗时</th>
                   </tr>
                 </thead>
                 <tbody>
                   {Object.entries(scorecard.by_stage).map(([stage, row]) => (
                     <tr key={stage} className="border-t border-[var(--border)]">
-                      <td className="py-1">{stage}</td>
+                      <td className="py-1">{stageLabel(stage)}</td>
                       <td>{row.attempts}</td>
                       <td>{row.accepted}</td>
                       <td>{row.model ?? '—'}</td>
                       <td>${row.cost_usd.toFixed(4)}</td>
                       <td>{row.turns}</td>
-                      <td>{row.cache_read_input_tokens.toLocaleString()}</td>
-                      <td>{Math.round(row.duration_ms)} ms</td>
+                      <td>{row.cache_read_input_tokens.toLocaleString('zh-CN')}</td>
+                      <td>{Math.round(row.duration_ms)} 毫秒</td>
                     </tr>
                   ))}
                 </tbody>
@@ -309,8 +320,7 @@ export default function RunDetail() {
             </>
           ) : (
             <p className="text-[var(--muted)]">
-              No span data for this run. Evaluation appears for runs started
-              from this app.
+              这个 run 暂无 span 数据。从本应用启动的任务会显示评估。
             </p>
           )}
         </CardContent>
@@ -319,7 +329,7 @@ export default function RunDetail() {
       <div className="grid gap-4 xl:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle>Stage timeline</CardTitle>
+            <CardTitle>阶段时间线</CardTitle>
           </CardHeader>
           <CardContent>
             <Timeline events={events} />
@@ -327,7 +337,7 @@ export default function RunDetail() {
         </Card>
         <Card>
           <CardHeader>
-            <CardTitle>Raw event log</CardTitle>
+            <CardTitle>原始事件日志</CardTitle>
           </CardHeader>
           <CardContent>
             <LogStream events={events} />

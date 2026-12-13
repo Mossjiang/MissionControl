@@ -116,12 +116,12 @@ test('renders the DEMO-101 actual path with inferred legacy gates', () => {
   expect(model.source).toContain('65ce752');
   expect(model.source).toContain('test-618b9367');
   expect(model.source).toContain('test-b184ba6e');
-  expect(model.source).toContain('FAIL');
+  expect(model.source).toContain('失败');
   expect(model.source).toContain('51601');
-  expect(model.source).toContain('approve (inferred)');
-  expect(model.source).toContain('retry (inferred)');
-  expect(model.source).toContain('N_GATE_PLAN_INFERRED{"gate_plan');
-  expect(model.source).toContain('done');
+  expect(model.source).toContain('批准（推断）');
+  expect(model.source).toContain('重试（推断）');
+  expect(model.source).toContain('N_GATE_PLAN_INFERRED{"计划闸门');
+  expect(model.source).toContain('完成');
 
   const planGate = model.nodes.find((node) => node.id === 'N_GATE_PLAN_INFERRED');
   expect(planGate?.inferred).toBe(true);
@@ -132,7 +132,7 @@ test('renders the DEMO-101 actual path with inferred legacy gates', () => {
   }
 
   const testGate = model.nodes.find(
-    (node) => node.kind === 'gate' && node.label.includes('gate_retry'),
+    (node) => node.kind === 'gate' && node.label.includes('重试闸门'),
   );
   expect(testGate?.inferred).toBe(true);
   expect(
@@ -173,11 +173,11 @@ test('uses explicit gate events when present', () => {
   const model = buildRunGraph(events, summary({ status: 'in_progress', stage: 'dev' }));
 
   const planGate = model.nodes.find(
-    (node) => node.kind === 'gate' && node.label.includes('gate_plan'),
+    (node) => node.kind === 'gate' && node.label.includes('计划闸门'),
   );
   expect(planGate?.inferred).toBe(false);
   expect(planGate?.action?.kind).toBe('navigate');
-  expect(model.source).not.toContain('approve (inferred)');
+  expect(model.source).not.toContain('批准（推断）');
 });
 
 test('renders an inferred pending plan gate without a dev stage', () => {
@@ -193,7 +193,7 @@ test('renders an inferred pending plan gate without a dev stage', () => {
   ];
   const model = buildRunGraph(events, summary({ status: 'planned', stage: 'plan' }));
 
-  expect(model.source).toContain('pending (inferred)');
+  expect(model.source).toContain('待处理（推断）');
   expect(ids(model)).not.toContain('N_DEV');
 });
 
@@ -218,8 +218,8 @@ test('renders a pending retry gate when the plan failed', () => {
     summary({ status: 'waiting_retry', stage: 'plan' }),
   );
 
-  expect(model.source).toContain('gate_retry');
-  expect(model.source).toContain('pending (inferred)');
+  expect(model.source).toContain('重试闸门');
+  expect(model.source).toContain('待处理（推断）');
   expect(ids(model)).not.toContain('N_DEV');
 });
 
@@ -266,7 +266,7 @@ test('renders dev fail then retry pass', () => {
 
   expect(model.source).toContain('dirty workspace');
   expect(model.source).toContain('dev-b');
-  expect(model.source).toContain('retry (inferred)');
+  expect(model.source).toContain('重试（推断）');
 });
 
 test('renders session_failed and empty runs as degraded graphs', () => {
@@ -275,12 +275,12 @@ test('renders session_failed and empty runs as degraded graphs', () => {
     summary({ status: 'blocked', stage: null }),
   );
   expect(failed.known).toBe(true);
-  expect(failed.source).toContain('blocked');
+  expect(failed.source).toContain('阻塞');
   expect(failed.source).toContain('jira unavailable');
 
   const empty = buildRunGraph([], summary({ status: 'unknown', stage: null }));
   expect(empty.known).toBe(false);
-  expect(empty.source).toContain('waiting for run events');
+  expect(empty.source).toContain('等待运行事件');
 });
 
 test('escapes dynamic labels and keeps the signature stable', () => {

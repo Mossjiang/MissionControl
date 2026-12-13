@@ -7,6 +7,7 @@ import Sessions from './Sessions';
 
 const api = vi.hoisted(() => ({
   fetchRuns: vi.fn(),
+  fetchRoutingOptions: vi.fn(),
   postRunAction: vi.fn(),
   sendMessage: vi.fn(),
   startRun: vi.fn(),
@@ -14,11 +15,40 @@ const api = vi.hoisted(() => ({
 
 vi.mock('../lib/api', () => ({
   fetchRuns: api.fetchRuns,
+  fetchRoutingOptions: api.fetchRoutingOptions,
   postRunAction: api.postRunAction,
   sendMessage: api.sendMessage,
   startRun: api.startRun,
   runEventsUrl: () => '/events',
 }));
+
+api.fetchRoutingOptions.mockResolvedValue({
+  agents: ['claude-code', 'dsh'],
+  templates: [
+    {
+      name: 'standard',
+      sensitivity: 'standard',
+      internal_only: false,
+      orchestrator: {},
+      stages: {
+        plan: { agent: 'claude-code', model: 'ANTHROPIC_MODEL', provider: 'anthropic', internal: false },
+        dev: { agent: 'claude-code', model: 'ANTHROPIC_MODEL', provider: 'anthropic', internal: false },
+        test: { agent: 'claude-code', model: 'ANTHROPIC_MODEL', provider: 'anthropic', internal: false },
+      },
+    },
+    {
+      name: 'security',
+      sensitivity: 'internal-only',
+      internal_only: true,
+      orchestrator: {},
+      stages: {
+        plan: { agent: 'claude-code', model: 'INTERNAL_ANTHROPIC_MODEL', provider: 'internal-anthropic', internal: true },
+        dev: { agent: 'claude-code', model: 'INTERNAL_ANTHROPIC_MODEL', provider: 'internal-anthropic', internal: true },
+        test: { agent: 'claude-code', model: 'INTERNAL_ANTHROPIC_MODEL', provider: 'internal-anthropic', internal: true },
+      },
+    },
+  ],
+});
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -49,11 +79,12 @@ test('lists active sessions and terminates one', async () => {
       updated_at: '2026-12-07T00:00:00Z',
       attempts: 1,
       last_event_type: 'attempt_started',
+      project_id: 'DEMO_PROJECT',
     },
   ]);
   api.postRunAction.mockResolvedValue({
     run_id: 'DEMO-1',
-    action: 'abort',
+    action: 'stop',
     accepted: true,
   });
   api.sendMessage.mockResolvedValue({
@@ -63,6 +94,7 @@ test('lists active sessions and terminates one', async () => {
     error: null,
   });
   vi.stubGlobal('EventSource', FakeEventSource);
+  const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -76,13 +108,20 @@ test('lists active sessions and terminates one', async () => {
   );
 
   expect(await screen.findByText('DEMO-1')).toBeInTheDocument();
+  expect(screen.getByText('DEMO_PROJECT')).toBeInTheDocument();
   fireEvent.click(screen.getByText('DEMO-1'));
-  expect(screen.getByText('Terminate')).toBeInTheDocument();
-  fireEvent.click(screen.getByText('Terminate'));
+  expect(screen.getByText('终止')).toBeInTheDocument();
+  fireEvent.click(screen.getByText('终止'));
 
   await waitFor(() =>
-    expect(api.postRunAction).toHaveBeenCalledWith('DEMO-1', 'abort'),
+    expect(api.postRunAction).toHaveBeenCalledWith(
+      'DEMO-1',
+      'stop',
+      undefined,
+    ),
   );
+  expect(confirmSpy).toHaveBeenCalled();
+  confirmSpy.mockRestore();
 
   fireEvent.change(
     screen.getByPlaceholderText('问关于这个 run 的问题，或请 agent 解释下一步…'),
@@ -95,6 +134,73 @@ test('lists active sessions and terminates one', async () => {
   await waitFor(() =>
     expect(api.sendMessage).toHaveBeenCalledWith('DEMO-1', '测试通过了吗？'),
   );
+});
+
+test('disables terminate while a run is stopping', async () => {
+  FakeEventSource.instances = [];
+  api.fetchRuns.mockResolvedValue([
+    {
+      run_id: 'DEMO-STOP',
+      status: 'stopping',
+      stage: 'plan',
+      template: 'standard',
+      sensitive: false,
+      updated_at: '2026-12-13T00:00:00Z',
+      attempts: 1,
+      last_event_type: 'run_stop_requested',
+    },
+  ]);
+  vi.stubGlobal('EventSource', FakeEventSource);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <Sessions />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(await screen.findByText('DEMO-STOP'));
+  const button = screen.getByRole('button', { name: '正在停止…' });
+  expect(button).toBeDisabled();
+});
+
+test('surfaces a stop failure in the session', async () => {
+  FakeEventSource.instances = [];
+  api.fetchRuns.mockResolvedValue([
+    {
+      run_id: 'DEMO-FAIL',
+      status: 'in_progress',
+      stage: 'plan',
+      template: 'standard',
+      sensitive: false,
+      updated_at: '2026-12-13T00:00:00Z',
+      attempts: 1,
+      last_event_type: 'attempt_started',
+    },
+  ]);
+  api.postRunAction.mockRejectedValue(new Error('run is not running'));
+  vi.stubGlobal('EventSource', FakeEventSource);
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <Sessions />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(await screen.findByText('DEMO-FAIL'));
+  fireEvent.click(screen.getByText('终止'));
+
+  expect(await screen.findByText('run is not running')).toBeInTheDocument();
 });
 
 test('renders a plan gate in the session and approves it', async () => {
@@ -155,7 +261,7 @@ test('renders a plan gate in the session and approves it', async () => {
   expect(
     await screen.findByRole('heading', { name: 'Plan' }),
   ).toBeInTheDocument();
-  fireEvent.click(screen.getByRole('button', { name: 'Approve plan' }));
+  fireEvent.click(screen.getByRole('button', { name: '批准计划' }));
 
   await waitFor(() =>
     expect(api.postRunAction).toHaveBeenCalledWith('DEMO-2', 'approve', {
@@ -225,8 +331,86 @@ test('renders review requests and human decisions as session messages', async ()
 
   expect(await screen.findByText('dev 阶段失败，等待人工决定。')).toBeInTheDocument();
   expect(screen.getByText('人工操作：人工要求重试（continue-from-patch）。')).toBeInTheDocument();
-  expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument();
 });
+
+test('renders a limit gate with continue, restart, and terminate', async () => {
+  FakeEventSource.instances = [];
+  api.fetchRuns.mockResolvedValue([
+    {
+      run_id: 'DEMO-4',
+      status: 'waiting_limit',
+      stage: 'plan',
+      template: 'standard',
+      sensitive: false,
+      updated_at: '2026-12-07T00:00:00Z',
+      attempts: 1,
+      last_event_type: 'gate_opened',
+    },
+  ]);
+  api.postRunAction.mockResolvedValue({
+    run_id: 'DEMO-4',
+    action: 'limit-continue',
+    accepted: true,
+  });
+  vi.stubGlobal('EventSource', FakeEventSource);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <Sessions />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(await screen.findByText('DEMO-4'));
+  const source = FakeEventSource.instances.at(-1);
+  act(() => {
+    source?.emit('gate_opened', {
+      seq: 4,
+      type: 'gate_opened',
+      stage: 'plan',
+      payload: { gate: 'limit', stage: 'plan' },
+    });
+    source?.emit('review_request', {
+      seq: 5,
+      type: 'review_request',
+      stage: 'plan',
+      payload: {
+        message: '阶段 plan 达到 budget 限额。',
+        gate: 'limit',
+        stage: 'plan',
+        gate_seq: 4,
+        limit_kind: 'budget',
+        turns: 100,
+        tool_calls: 100,
+        cost_usd: 5.126,
+        cumulative_cost_usd: 5.126,
+        can_continue: true,
+        can_restart: true,
+        next_limits: { max_budget_usd: 5 },
+        summary_preview: '## Last agent output\nplan draft',
+      },
+    });
+  });
+
+  expect(await screen.findByText('阶段 plan 达到 budget 限额。')).toBeInTheDocument();
+  expect(screen.getByText(/继续后的限额/)).toBeInTheDocument();
+  expect(screen.getByText(/plan draft/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '继续（保留会话）' }));
+
+  await waitFor(() =>
+    expect(api.postRunAction).toHaveBeenCalledWith(
+      'DEMO-4',
+      'limit-continue',
+      undefined,
+    ),
+  );
+});
+
 
 test('refreshes the right-hand session when switching runs', async () => {
   FakeEventSource.instances = [];
@@ -335,4 +519,52 @@ test('filters sessions by task key', async () => {
 
   expect(screen.queryByText('DEMO-1')).not.toBeInTheDocument();
   expect(screen.getByText('DEMO-2')).toBeInTheDocument();
+});
+
+test('creates a session with template and stage routing overrides', async () => {
+  FakeEventSource.instances = [];
+  api.fetchRuns.mockResolvedValue([]);
+  api.startRun.mockResolvedValue({
+    run_id: 'DEMO-9',
+    status: 'starting',
+    interrupt: [],
+  });
+  vi.stubGlobal('EventSource', FakeEventSource);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <Sessions />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(
+    await screen.findByRole('button', { name: '新建任务' }),
+  );
+  fireEvent.change(screen.getByPlaceholderText('DEMO-101'), {
+    target: { value: 'DEMO-9' },
+  });
+  fireEvent.change(screen.getByLabelText('模板'), {
+    target: { value: 'security' },
+  });
+  fireEvent.change(screen.getByLabelText('plan agent'), {
+    target: { value: 'claude-code' },
+  });
+  fireEvent.change(screen.getByLabelText('plan model'), {
+    target: { value: 'internal-model' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
+
+  await waitFor(() =>
+    expect(api.startRun).toHaveBeenCalledWith('DEMO-9', {
+      template: 'security',
+      stage_overrides: {
+        plan: { agent: 'claude-code', model: 'internal-model' },
+      },
+    }),
+  );
 });

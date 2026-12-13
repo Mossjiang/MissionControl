@@ -17,6 +17,8 @@ def test_loads_both_pilot_projects() -> None:
     assert group.components["java"].runtime is Runtime.windows
     assert group.components["web"].depends_on == ["dotnet"]
     assert group.toolchain["mvn"].endswith("mvn.cmd")
+    assert group.code_search.enabled is True
+    assert group.code_search.top_k == 10
 
 
 def test_loads_multi_repo_components_with_source_paths() -> None:

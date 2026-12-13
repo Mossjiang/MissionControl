@@ -1,0 +1,26 @@
+# Reusable agent connection profiles.
+#
+# Profiles contain environment-variable *names*, never endpoint values or
+# credentials.  The selected profile is expanded into each stage at load time.
+profiles:
+  claude-external:
+    agent: claude-code
+    provider: anthropic
+    internal: false
+    base_url_env: ANTHROPIC_BASE_URL
+    auth_token_env: ANTHROPIC_AUTH_TOKEN
+    default_model: ANTHROPIC_MODEL
+
+  claude-internal:
+    agent: claude-code
+    provider: internal-anthropic
+    internal: true
+    base_url_env: INTERNAL_ANTHROPIC_BASE_URL
+    auth_token_env: INTERNAL_ANTHROPIC_AUTH_TOKEN
+    default_model: INTERNAL_ANTHROPIC_MODEL
+
+  dsh-internal:
+    agent: dsh
+    provider: automodel
+    internal: true
+    default_model: Qwen/Qwen3.8-Flash-Next

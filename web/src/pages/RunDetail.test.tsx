@@ -34,7 +34,7 @@ vi.mock('../lib/api', () => ({
 }));
 
 vi.mock('../components/RunGraph', () => ({
-  RunGraph: () => <div>Execution graph body</div>,
+  RunGraph: () => <div>执行图内容</div>,
 }));
 
 class FakeEventSource {
@@ -74,13 +74,13 @@ test('renders run detail and links to the session gate', async () => {
   );
 
   expect(await screen.findByText('DEMO-1')).toBeInTheDocument();
-  expect(screen.getByText('Execution graph')).toBeInTheDocument();
-  expect(screen.getByText('Execution graph body')).toBeInTheDocument();
-  expect(screen.getByText('Stage timeline')).toBeInTheDocument();
-  expect(screen.getByText('Raw event log')).toBeInTheDocument();
-  expect(screen.getByText('Human gate')).toBeInTheDocument();
-  expect(screen.getByText(/等待 retry gate/)).toBeInTheDocument();
+  expect(screen.getByText('执行图')).toBeInTheDocument();
+  expect(screen.getByText('执行图内容')).toBeInTheDocument();
+  expect(screen.getByText('阶段时间线')).toBeInTheDocument();
+  expect(screen.getByText('原始事件日志')).toBeInTheDocument();
+  expect(screen.getByText('人工闸门')).toBeInTheDocument();
+  expect(screen.getByText(/等待重试闸门/)).toBeInTheDocument();
 
-  const link = screen.getByRole('link', { name: '在 Session 中处理' });
+  const link = screen.getByRole('link', { name: '在任务中处理' });
   expect(link).toHaveAttribute('href', '/sessions?run=DEMO-1');
 });

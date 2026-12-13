@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
 import yaml
 
@@ -36,6 +37,8 @@ class AgentRunSpec:
     max_turns: int | None = None
     max_tool_calls: int | None = None
     windows_git_shim: bool = False
+    resume_session_id: str | None = None
+    on_started: Callable[[int], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +53,11 @@ class AttemptSpec:
     test_plan: TestPlan | None = None
     test_toolchain: dict[str, str] | None = None
     initial_patch: str | None = None
+    resume_worktree: str | None = None
+    resume_worktree_branch: str | None = None
+    prior_cumulative_cost_usd: float | None = None
+    cost_is_session_cumulative: bool = False
+    cancel_event: threading.Event | None = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +86,13 @@ class AttemptResult:
     cap_hit: str | None = None
     failure_class: str | None = None
     failure_artifacts: tuple[str, ...] = ()
+    limit_kind: str | None = None
+    session_id: str | None = None
+    resumable: bool = False
+    limit_summary_ref: str | None = None
+    cumulative_cost_usd: float | None = None
+    worktree_branch: str | None = None
+    cancelled: bool = False
 
 
 class AgentExecutor(Protocol):
@@ -125,6 +140,40 @@ def _kill_process(process: subprocess.Popen[str]) -> None:
     try:
         process.kill()
     except OSError:
+        pass
+
+
+def _terminate_process(process: subprocess.Popen[str], *, timeout_sec: int = 5) -> None:
+    """Ask the agent to stop before forcing it.
+
+    Claude Code persists its transcript continuously, but SIGTERM gives the
+    in-flight turn a better chance to flush than SIGKILL.  A resumed session is
+    only useful if the transcript contains the prior work.
+    """
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        else:
+            process.terminate()
+    except (OSError, ProcessLookupError):
+        try:
+            process.terminate()
+        except OSError:
+            pass
+    try:
+        process.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        _kill_process(process)
+
+
+def _notify_started(spec: AgentRunSpec, pid: int) -> None:
+    callback = spec.on_started
+    if callback is None:
+        return
+    try:
+        callback(pid)
+    except Exception:
+        # Process identity telemetry must never break the agent run.
         pass
 
 
@@ -212,6 +261,7 @@ class SubprocessAgentExecutor:
             )
             return result
 
+        _notify_started(spec, process.pid)
         counter = StreamCounter(
             max_turns=spec.max_turns, max_tool_calls=spec.max_tool_calls
         )
@@ -271,13 +321,13 @@ class SubprocessAgentExecutor:
         while True:
             if cap_event.wait(0.1):
                 status = "tool_budget_exceeded"
-                _kill_process(process)
+                _terminate_process(process)
                 break
             if process.poll() is not None:
                 break
             if cancel_event is not None and cancel_event.is_set():
                 status = "cancelled"
-                _kill_process(process)
+                _terminate_process(process)
                 break
             if time.monotonic() - started >= spec.timeout_sec:
                 status = "timeout"
@@ -318,10 +368,14 @@ class SubprocessAgentExecutor:
             cap_hit=counter.exceeded,
             terminal_reason=stats.terminal_reason,
             cost_usd=stats.cost_usd,
+            cumulative_cost_usd=stats.cost_usd,
             input_tokens=stats.input_tokens,
             cache_read_input_tokens=stats.cache_read_input_tokens,
             output_tokens=stats.output_tokens,
             tool_names=stats.tool_names,
+            session_id=stats.session_id,
+            last_agent_text=stats.last_agent_text,
+            last_write_content=stats.last_write_content,
         )
         _write_agent_log(
             log_path,
@@ -431,6 +485,7 @@ class SubprocessAgentExecutor:
             else:
                 os.environ["WSLENV"] = old_wslenv
 
+        _notify_started(spec, process.pid)
         status = "success"
         stdout = ""
         stderr = ""
@@ -445,8 +500,15 @@ class SubprocessAgentExecutor:
                 first = False
                 if cancel_event is not None and cancel_event.is_set():
                     status = "cancelled"
-                    _kill_process(process)
-                    stdout, stderr = process.communicate()
+                    _terminate_process(process)
+                    try:
+                        stdout, stderr = process.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        _kill_process(process)
+                        try:
+                            stdout, stderr = process.communicate(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            stdout, stderr = "", ""
                     break
                 if time.monotonic() - started >= spec.timeout_sec:
                     status = "timeout"
@@ -484,10 +546,14 @@ class SubprocessAgentExecutor:
             cap_hit=counter.exceeded,
             terminal_reason=stats.terminal_reason,
             cost_usd=stats.cost_usd,
+            cumulative_cost_usd=stats.cost_usd,
             input_tokens=stats.input_tokens,
             cache_read_input_tokens=stats.cache_read_input_tokens,
             output_tokens=stats.output_tokens,
             tool_names=stats.tool_names,
+            session_id=stats.session_id,
+            last_agent_text=stats.last_agent_text,
+            last_write_content=stats.last_write_content,
         )
         _write_agent_log(
             log_path,
@@ -553,40 +619,50 @@ class AttemptRunner:
             )
         return None
 
-    def _classify_agent_failure(
-        self, spec: AttemptSpec, agent_result: CommandResult
-    ) -> tuple[str | None, str | None]:
-        """Return (failure_class, reason) for budget-style terminations.
-
-        These are not product-code failures: the attempt must stay
-        distinguishable from a broken edit or a failing test so the retry gate
-        can offer the right action.
-        """
-        if spec.stage != "dev":
-            return None, None
+    @staticmethod
+    def _limit_kind(agent_result: CommandResult) -> str | None:
         if agent_result.status == "tool_budget_exceeded":
-            cap = agent_result.cap_hit or "tool_calls"
-            return (
-                "dev_tool_budget_exceeded",
-                "dev_tool_budget_exceeded: "
-                f"{cap} reached ({agent_result.tool_calls} tool calls, "
-                f"{agent_result.turns} turns)",
-            )
+            return agent_result.cap_hit or "max_tool_calls"
         if agent_result.terminal_reason in (
             "budget_exhausted",
             "error_max_budget_usd",
         ):
+            return "budget"
+        return None
+
+    def _classify_agent_failure(
+        self, spec: AttemptSpec, agent_result: CommandResult
+    ) -> tuple[str | None, str | None]:
+        """Return (failure_class, reason) for limit-style terminations.
+
+        These are not product-code failures: the attempt must stay
+        distinguishable from a broken edit or a failing test so the limit gate
+        can offer the right action.
+        """
+        limit_kind = self._limit_kind(agent_result)
+        if limit_kind is None:
+            return None, None
+        usage = (
+            f"{agent_result.tool_calls} tool calls, "
+            f"{agent_result.turns} turns"
+        )
+        if limit_kind == "budget":
             cost = (
-                f", cost_usd={agent_result.cost_usd}"
-                if agent_result.cost_usd is not None
+                f", cumulative_cost_usd={agent_result.cumulative_cost_usd}"
+                if agent_result.cumulative_cost_usd is not None
                 else ""
             )
-            return (
-                "dev_budget_exhausted",
-                "dev_budget_exhausted: terminal_reason="
-                f"{agent_result.terminal_reason}{cost}",
+            reason = (
+                "limit_exceeded: budget reached "
+                f"(terminal_reason={agent_result.terminal_reason}{cost})"
             )
-        return None, None
+            if spec.stage == "dev":
+                return "dev_budget_exhausted", reason
+            return "limit_exceeded", reason
+        reason = f"limit_exceeded: {limit_kind} reached ({usage})"
+        if spec.stage == "dev":
+            return "dev_tool_budget_exceeded", reason
+        return "limit_exceeded", reason
 
     def _capture_patch(self, worktree: Worktree) -> str:
         """Stage everything, then return the full diff against the base commit."""
@@ -672,6 +748,7 @@ class AttemptRunner:
         if cap_class:
             classes.append(cap_class)
         hints = (
+            ("limit_exceeded", "limit_exceeded"),
             ("patch_apply_failed", "patch_apply_failed"),
             ("missing manifest", "missing_manifest"),
             ("missing artifact", "missing_artifact"),
@@ -700,6 +777,7 @@ class AttemptRunner:
         patch_text: str,
         checkpoint_commit: str | None,
         classes: list[str],
+        attempt_cost_usd: float | None = None,
     ) -> tuple[str, ...]:
         reason = "; ".join(problems)
         files = sorted(
@@ -721,8 +799,13 @@ class AttemptRunner:
         ]
         if agent_result.cap_hit:
             summary.append(f"- Cap reached: {agent_result.cap_hit}")
-        if agent_result.cost_usd is not None:
-            summary.append(f"- Cost (USD): {agent_result.cost_usd}")
+        if attempt_cost_usd is not None:
+            summary.append(f"- Attempt cost (USD): {attempt_cost_usd}")
+        if agent_result.cumulative_cost_usd is not None:
+            summary.append(
+                f"- Session cumulative cost (USD): "
+                f"{agent_result.cumulative_cost_usd}"
+            )
         summary.append(
             f"- Tokens: input={agent_result.input_tokens}, "
             f"cache_read={agent_result.cache_read_input_tokens}, "
@@ -754,8 +837,15 @@ class AttemptRunner:
             "turns": agent_result.turns,
             "tool_calls": agent_result.tool_calls,
             "cap_hit": agent_result.cap_hit,
+            "limit_kind": self._limit_kind(agent_result),
+            "session_id": agent_result.session_id,
             "terminal_reason": agent_result.terminal_reason,
-            "cost_usd": agent_result.cost_usd,
+            "cost_usd": (
+                attempt_cost_usd
+                if attempt_cost_usd is not None
+                else agent_result.cost_usd
+            ),
+            "cumulative_cost_usd": agent_result.cumulative_cost_usd,
             "input_tokens": agent_result.input_tokens,
             "cache_read_input_tokens": agent_result.cache_read_input_tokens,
             "output_tokens": agent_result.output_tokens,
@@ -772,33 +862,181 @@ class AttemptRunner:
         )
         return ("failed.patch", "failed_diff.md", "failure.json")
 
+    def _write_limit_summary(
+        self,
+        spec: AttemptSpec,
+        artifact_dir: Path,
+        *,
+        limit_kind: str,
+        agent_result: CommandResult,
+        patch_text: str,
+        attempt_cost_usd: float | None,
+    ) -> str:
+        files = sorted(
+            {
+                match.group(2)
+                for match in re.finditer(
+                    r"^diff --git a/(.+?) b/(.+?)$", patch_text, re.MULTILINE
+                )
+            }
+        )
+        summary = [
+            f"# Limit summary: {spec.stage} attempt {spec.attempt_id}",
+            "",
+            f"- Limit: {limit_kind}",
+            f"- Turns: {agent_result.turns}",
+            f"- Tool calls: {agent_result.tool_calls}",
+        ]
+        if attempt_cost_usd is not None:
+            summary.append(f"- Attempt cost (USD): {attempt_cost_usd}")
+        if agent_result.cumulative_cost_usd is not None:
+            summary.append(
+                f"- Session cumulative cost (USD): {agent_result.cumulative_cost_usd}"
+            )
+        if agent_result.session_id:
+            summary.append(f"- Agent session: {agent_result.session_id}")
+        summary += ["", "## Files changed", ""]
+        summary += [f"- {path}" for path in files] if files else ["(none)"]
+        last_output = agent_result.last_write_content or agent_result.last_agent_text
+        if last_output:
+            summary += [
+                "",
+                "## Last agent output",
+                "",
+                last_output[:12_000],
+            ]
+        if patch_text:
+            summary += [
+                "",
+                "## Diff (truncated)",
+                "",
+                "```diff",
+                patch_text[:3000],
+                "```",
+            ]
+        summary.append("")
+        (artifact_dir / "limit_summary.md").write_text(
+            "\n".join(summary), encoding="utf-8"
+        )
+        return f"artifacts/{spec.attempt_id}/limit_summary.md"
+
+    def _attempt_cost(
+        self, spec: AttemptSpec, agent_result: CommandResult
+    ) -> float | None:
+        total = (
+            agent_result.cumulative_cost_usd
+            if agent_result.cumulative_cost_usd is not None
+            else agent_result.cost_usd
+        )
+        if (
+            spec.agent.runtime == "wsl"
+            and spec.cost_is_session_cumulative
+            and spec.prior_cumulative_cost_usd is not None
+            and total is not None
+        ):
+            return max(total - spec.prior_cumulative_cost_usd, 0.0)
+        return agent_result.cost_usd if agent_result.cost_usd is not None else total
+
     def run(self, spec: AttemptSpec) -> AttemptResult:
         artifact_dir = Path(spec.artifact_dir)
         artifact_dir.mkdir(parents=True, exist_ok=True)
-        worktree = self.git_workspace.prepare(spec.attempt_id, spec.base_commit)
-        if spec.initial_patch is not None:
+        if spec.resume_worktree:
+            resume_path = Path(spec.resume_worktree)
+            if not resume_path.exists():
+                raise WorkspaceError(
+                    f"resume workspace does not exist: {resume_path}"
+                )
+            worktree = Worktree(
+                attempt_id=spec.attempt_id,
+                path=resume_path,
+                branch=spec.resume_worktree_branch
+                or f"attempt-{spec.attempt_id}",
+                base_commit=spec.base_commit,
+            )
+        else:
+            worktree = self.git_workspace.prepare(
+                spec.attempt_id, spec.base_commit
+            )
+        if spec.initial_patch is not None and not spec.resume_worktree:
             try:
                 self.git_workspace.apply_patch(worktree, spec.initial_patch)
             except WorkspaceError as exc:
                 return self._patch_failure(spec, artifact_dir, worktree, exc)
-        agent_result = self.executor.run(
-            spec.agent,
-            cwd=worktree.path,
-            log_path=artifact_dir / "agent.log",
+        if spec.cancel_event is not None and spec.cancel_event.is_set():
+            agent_result = CommandResult(
+                runtime="agent",
+                command=" ".join(spec.agent.command),
+                cwd=str(worktree.path),
+                status="cancelled",
+                exit_code=None,
+                stdout="",
+                stderr="cancelled before agent start",
+                duration_ms=0,
+                log_path=str(artifact_dir / "agent.log"),
+            )
+            _write_agent_log(
+                artifact_dir / "agent.log",
+                command=spec.agent.command,
+                cwd=worktree.path,
+                status="cancelled",
+                exit_code=None,
+                stdout="",
+                stderr="cancelled before agent start",
+            )
+        else:
+            agent_result = self.executor.run(
+                spec.agent,
+                cwd=worktree.path,
+                log_path=artifact_dir / "agent.log",
+                cancel_event=spec.cancel_event,
+            )
+        cancelled = agent_result.status == "cancelled" or (
+            spec.cancel_event is not None and spec.cancel_event.is_set()
         )
+        attempt_cost = self._attempt_cost(spec, agent_result)
+        result_total = (
+            agent_result.cumulative_cost_usd
+            if agent_result.cumulative_cost_usd is not None
+            else agent_result.cost_usd
+        )
+        if (
+            not spec.cost_is_session_cumulative
+            and spec.prior_cumulative_cost_usd is not None
+            and result_total is not None
+        ):
+            cumulative_cost = spec.prior_cumulative_cost_usd + result_total
+        else:
+            cumulative_cost = result_total
 
         problems: list[str] = []
-        cap_class, cap_reason = self._classify_agent_failure(spec, agent_result)
-        if cap_reason:
-            problems.append(cap_reason)
-        elif agent_result.status != "success":
-            problems.append(
-                f"agent {agent_result.status} (exit {agent_result.exit_code})"
-            )
+        if cancelled:
+            limit_kind = None
+            cap_class, cap_reason = None, None
+            problems.append("agent cancelled")
+        else:
+            limit_kind = self._limit_kind(agent_result)
+            cap_class, cap_reason = self._classify_agent_failure(spec, agent_result)
+            if cap_reason:
+                problems.append(cap_reason)
+            elif agent_result.status != "success":
+                problems.append(
+                    f"agent {agent_result.status} (exit {agent_result.exit_code})"
+                )
+        if (
+            not cancelled
+            and spec.cancel_event is not None
+            and spec.cancel_event.is_set()
+        ):
+            # A stop can arrive while the harness is validating the agent
+            # result.  It must win before any dev commit is accepted.
+            cancelled = True
+            limit_kind = None
+            cap_class = None
+            problems.append("agent cancelled")
 
         patch_text = ""
         checkpoint_commit: str | None = None
-        if cap_class:
+        if cap_class and spec.stage == "dev":
             patch_text, checkpoint_commit, checkpoint_problem = (
                 self._checkpoint_dev_worktree(spec, worktree)
             )
@@ -807,48 +1045,49 @@ class AttemptRunner:
 
         manifest: ArtifactManifest | None = None
         manifest_path = artifact_dir / "manifest.json"
-        if not manifest_path.exists() and self.synthesize_manifest:
-            manifest = self._synthesize_manifest(spec, worktree, artifact_dir)
-            if manifest is not None:
-                manifest.write(manifest_path)
-        if not manifest_path.exists() and self.synthesize_manifest:
-            manifest = self._synthesize_manifest(spec, worktree, artifact_dir)
-            if manifest is not None:
-                manifest.write(manifest_path)
-        if not manifest_path.exists():
-            problems.append("missing manifest.json")
-        else:
-            try:
-                manifest = ArtifactManifest.read(manifest_path)
-            except ManifestError as exc:
-                if self.synthesize_manifest:
-                    manifest = self._synthesize_manifest(spec, worktree, artifact_dir)
-                    if manifest is not None:
-                        manifest.write(manifest_path)
+        if not cancelled:
+            if not manifest_path.exists() and self.synthesize_manifest:
+                manifest = self._synthesize_manifest(spec, worktree, artifact_dir)
+                if manifest is not None:
+                    manifest.write(manifest_path)
+            if not manifest_path.exists():
+                problems.append("missing manifest.json")
+            else:
+                try:
+                    manifest = ArtifactManifest.read(manifest_path)
+                except ManifestError as exc:
+                    if self.synthesize_manifest:
+                        manifest = self._synthesize_manifest(
+                            spec, worktree, artifact_dir
+                        )
+                        if manifest is not None:
+                            manifest.write(manifest_path)
+                        else:
+                            problems.append(str(exc))
                     else:
                         problems.append(str(exc))
-                else:
-                    problems.append(str(exc))
-            if manifest is not None:
-                problems.extend(
-                    validate_artifacts(manifest, artifact_dir, spec.required_artifacts)
-                )
-                if spec.stage == "dev":
-                    if not manifest.result_commit:
-                        problems.append("missing result_commit")
-                    elif not self.git_workspace.has_commit_in(
-                        worktree, manifest.result_commit
-                    ):
-                        problems.append(
-                            f"invalid result_commit: {manifest.result_commit}"
+                if manifest is not None:
+                    problems.extend(
+                        validate_artifacts(
+                            manifest, artifact_dir, spec.required_artifacts
                         )
+                    )
+                    if spec.stage == "dev":
+                        if not manifest.result_commit:
+                            problems.append("missing result_commit")
+                        elif not self.git_workspace.has_commit_in(
+                            worktree, manifest.result_commit
+                        ):
+                            problems.append(
+                                f"invalid result_commit: {manifest.result_commit}"
+                            )
 
         status = self.git_workspace.status(worktree)
         if status:
             problems.append("dirty worktree: " + status.replace("\n", "; "))
 
         result_commit = self.git_workspace.head(worktree)
-        if not status and spec.stage == "dev":
+        if not cancelled and not status and spec.stage == "dev":
             try:
                 result_commit = self.git_workspace.accept(worktree)
             except WorkspaceError as exc:
@@ -886,7 +1125,25 @@ class AttemptRunner:
                 patch_text=patch_text,
                 checkpoint_commit=checkpoint_commit,
                 classes=failure_classes,
+                attempt_cost_usd=attempt_cost,
             )
+
+        limit_summary_ref: str | None = None
+        if limit_kind:
+            if not patch_text:
+                try:
+                    patch_text = self._capture_patch(worktree)
+                except WorkspaceError:
+                    patch_text = ""
+            limit_summary_ref = self._write_limit_summary(
+                spec,
+                artifact_dir,
+                limit_kind=limit_kind,
+                agent_result=agent_result,
+                patch_text=patch_text,
+                attempt_cost_usd=attempt_cost,
+            )
+            failure_artifacts = (*failure_artifacts, "limit_summary.md")
 
         return AttemptResult(
             run_id=spec.run_id,
@@ -903,7 +1160,8 @@ class AttemptRunner:
             test_report=test_report,
             turns=agent_result.turns,
             tool_calls=agent_result.tool_calls,
-            cost_usd=agent_result.cost_usd,
+            cost_usd=attempt_cost,
+            cumulative_cost_usd=cumulative_cost,
             input_tokens=agent_result.input_tokens,
             cache_read_input_tokens=agent_result.cache_read_input_tokens,
             output_tokens=agent_result.output_tokens,
@@ -913,4 +1171,12 @@ class AttemptRunner:
             cap_hit=agent_result.cap_hit,
             failure_class=failure_classes[0] if failure_classes else None,
             failure_artifacts=failure_artifacts,
+            limit_kind=limit_kind,
+            session_id=agent_result.session_id,
+            resumable=bool(
+                agent_result.session_id and Path(worktree.path).exists()
+            ),
+            limit_summary_ref=limit_summary_ref,
+            worktree_branch=worktree.branch,
+            cancelled=cancelled,
         )

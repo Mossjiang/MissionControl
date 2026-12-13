@@ -19,7 +19,13 @@ class ChatService(Protocol):
 
 
 class RunController(Protocol):
-    async def start(self, ticket_key: str) -> dict: ...
+    async def start(
+        self,
+        ticket_key: str,
+        *,
+        template: str | None = None,
+        stage_overrides: dict | None = None,
+    ) -> dict: ...
 
     async def approve(self, run_id: str, decision: dict | None = None) -> None: ...
 
@@ -29,7 +35,17 @@ class RunController(Protocol):
         self, run_id: str, decision: dict | None = None
     ) -> None: ...
 
+    async def limit_continue(
+        self, run_id: str, decision: dict | None = None
+    ) -> None: ...
+
+    async def limit_restart(
+        self, run_id: str, decision: dict | None = None
+    ) -> None: ...
+
     async def abort(self, run_id: str) -> None: ...
+
+    async def stop(self, run_id: str) -> None: ...
 
 
 @dataclass
@@ -40,3 +56,4 @@ class AppContext:
     runs_root: Path | None = None
     chat: ChatService | None = None
     knowledge_store: KnowledgeStore | None = None
+    templates_dir: Path | None = None

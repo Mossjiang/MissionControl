@@ -80,10 +80,27 @@ def test_tool_call_cap_is_reported() -> None:
     assert counter.tool_calls == 2
 
 
+def test_zero_tool_call_cap_means_unlimited() -> None:
+    counter = StreamCounter(max_tool_calls=0)
+
+    assert counter.feed_line(assistant_line("m1", "t1")) is None
+    assert counter.feed_line(assistant_line("m2", "t2")) is None
+    assert counter.tool_calls == 2
+    assert counter.exceeded is None
+
+
 def test_turn_cap_is_reported() -> None:
     counter = StreamCounter(max_turns=1)
 
     assert counter.feed_line(assistant_line("m1", "t1")) == "max_turns"
+
+
+def test_zero_turn_cap_means_unlimited() -> None:
+    counter = StreamCounter(max_turns=0)
+
+    assert counter.feed_line(assistant_line("m1", "t1")) is None
+    assert counter.feed_line(assistant_line("m2", "t2")) is None
+    assert counter.exceeded is None
 
 
 def test_dsh_tool_events_are_counted() -> None:
@@ -94,6 +111,52 @@ def test_dsh_tool_events_are_counted() -> None:
     assert counter.tool_calls == 2
     assert counter.stats.tool_names == {"Read": 1, "Edit": 1}
     assert counter.exceeded == "max_tool_calls"
+
+
+def test_captures_claude_session_id_and_last_output() -> None:
+    counter = StreamCounter()
+    counter.feed_line(
+        json.dumps({"type": "system", "subtype": "init", "session_id": "s1"})
+    )
+    counter.feed_line(
+        json.dumps(
+            {
+                "type": "assistant",
+                "session_id": "s1",
+                "message": {
+                    "id": "m1",
+                    "content": [
+                        {"type": "text", "text": "Plan draft"},
+                        {
+                            "type": "tool_use",
+                            "id": "w1",
+                            "name": "Write",
+                            "input": {
+                                "file_path": "plan.md",
+                                "content": "full plan",
+                            },
+                        },
+                    ],
+                },
+            }
+        )
+    )
+
+    stats = counter.stats
+    assert stats.session_id == "s1"
+    assert stats.last_agent_text == "Plan draft"
+    assert stats.last_write_content == "full plan"
+
+
+def test_captures_dsh_session_id() -> None:
+    counter = StreamCounter()
+    counter.feed_line(
+        json.dumps(
+            {"type": "session", "session_id": "dsh-1", "model": "test-model"}
+        )
+    )
+
+    assert counter.stats.session_id == "dsh-1"
 
 
 def test_non_json_lines_are_ignored() -> None:

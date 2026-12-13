@@ -1,37 +1,33 @@
-# Standard template: per-stage models can mix external and internal.
-# A model value may name an environment variable (e.g. ANTHROPIC_MODEL);
-# it is resolved before the agent command is built and fails closed if unset.
+# Standard template: Claude Code uses the external Anthropic-compatible
+# endpoint.  Connection details come from the claude-external profile.
+# Stage limit semantics:
+# - max_turns: 0 disables the turn cap; omit the key for the same effect.
+# - max_tool_calls: 0 disables the tool-call cap.
+# - max_budget_usd: 0 disables the Claude Code USD budget cap.
 name: standard
 sensitivity: standard
 internal_only: false
 orchestrator:
-  provider: claude-code
+  profile: claude-external
   model: ANTHROPIC_MODEL
-  internal: false
 stages:
   plan:
-    agent: claude-code
-    provider: anthropic
+    profile: claude-external
     model: ANTHROPIC_MODEL
-    internal: false
-    max_tool_calls: 20
-    max_budget_usd: 5
+    max_tool_calls: 0
+    max_budget_usd: 0
     effort: medium
   dev:
-    agent: claude-code
-    provider: anthropic
+    profile: claude-external
     model: ANTHROPIC_MODEL
-    internal: true
     # A USD cap alone lets the agent explore until the attempt is
     # unrecoverable.  Stop by tool count and make commit+manifest the
     # checkpoint that happens before any optional verification.
-    max_turns: 60
-    max_tool_calls: 40
-    max_budget_usd: 8
+    # max_turns: 0  # omitted: no turn cap
+    max_tool_calls: 0
+    max_budget_usd: 0
     checkpoint_after_edits: true
     effort: medium
   test:
-    agent: claude-code
-    provider: anthropic
+    profile: claude-external
     model: ANTHROPIC_MODEL
-    internal: false

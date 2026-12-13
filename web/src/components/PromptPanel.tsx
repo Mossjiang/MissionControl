@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 
 import { fetchPrompt, fetchPrompts } from '../lib/api';
+import { stageLabel } from '../lib/labels';
 
 export function PromptPanel({ runId }: { runId: string }) {
   const [attemptId, setAttemptId] = useState<string | null>(null);
@@ -43,7 +44,7 @@ export function PromptPanel({ runId }: { runId: string }) {
         >
           {prompts.map((item) => (
             <option key={item.attempt_id} value={item.attempt_id}>
-              {item.stage} · {item.attempt_id}
+              {stageLabel(item.stage)} · {item.attempt_id}
             </option>
           ))}
         </select>
@@ -51,14 +52,14 @@ export function PromptPanel({ runId }: { runId: string }) {
       {detail ? (
         <>
           <div className="flex flex-wrap gap-2 text-xs text-[var(--muted)]">
-            <span>stage: {detail.stage}</span>
-            <span>model: {detail.model ?? '—'}</span>
-            <span>chars: {detail.prompt_chars ?? '—'}</span>
-            <span>version: {detail.prompt_version ?? '—'}</span>
-            <span>sha256: {(detail.prompt_sha256 ?? '').slice(0, 12)}…</span>
+            <span>阶段：{stageLabel(detail.stage)}</span>
+            <span>模型：{detail.model ?? '—'}</span>
+            <span>字符数：{detail.prompt_chars ?? '—'}</span>
+            <span>版本：{detail.prompt_version ?? '—'}</span>
+            <span>SHA256：{(detail.prompt_sha256 ?? '').slice(0, 12)}…</span>
           </div>
           <div>
-            <p className="mb-1 text-xs font-medium">Prompt</p>
+            <p className="mb-1 text-xs font-medium">提示词</p>
             <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-lg bg-[#fafaf7] p-3 text-xs leading-5">
               {detail.content}
             </pre>
@@ -66,7 +67,7 @@ export function PromptPanel({ runId }: { runId: string }) {
           {detail.diff ? (
             <div>
               <p className="mb-1 text-xs font-medium">
-                Diff vs {detail.previous_attempt_id}
+                与 {detail.previous_attempt_id} 的差异
               </p>
               <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-lg bg-[#fafaf7] p-3 text-xs leading-5">
                 {detail.diff.split('\n').map((line, index) => (
@@ -88,7 +89,7 @@ export function PromptPanel({ runId }: { runId: string }) {
           ) : null}
         </>
       ) : (
-        <p className="text-[var(--muted)]">Loading prompt snapshot…</p>
+        <p className="text-[var(--muted)]">正在加载提示词快照…</p>
       )}
     </div>
   );

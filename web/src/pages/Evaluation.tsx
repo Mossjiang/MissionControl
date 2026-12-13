@@ -17,7 +17,7 @@ export default function Evaluation() {
   });
 
   if (isLoading) {
-    return <p className="text-sm text-[var(--muted)]">Loading scorecards…</p>;
+    return <p className="text-sm text-[var(--muted)]">正在加载评分卡…</p>;
   }
   if (error) {
     return <p className="text-sm text-[var(--danger)]">{(error as Error).message}</p>;
@@ -26,30 +26,30 @@ export default function Evaluation() {
   return (
     <div className="space-y-4">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">Evaluation</h1>
+        <h1 className="text-xl font-semibold tracking-tight">评估</h1>
         <p className="text-sm text-[var(--muted)]">
-          每次 run 的 span 汇总为证据卡：尝试次数、返工、人工闸门、成本、内部/外部调用。
+          每次任务的 span 汇总为证据卡：尝试次数、返工、人工闸门、成本、内部/外部调用。
           系统只提供证据，是否调整模板或知识由你决定。
         </p>
       </div>
       <Card>
         <CardHeader>
-          <CardTitle>Run scorecards</CardTitle>
+          <CardTitle>运行评分卡</CardTitle>
         </CardHeader>
         <CardContent className="overflow-auto">
           <table className="w-full min-w-[42rem] text-left text-sm">
             <thead className="text-xs text-[var(--muted)]">
               <tr>
-                <th className="py-2">Run</th>
-                <th>Template</th>
-                <th>Attempts</th>
-                <th>Rework</th>
-                <th>Test</th>
-                <th>External</th>
-                <th>Cost</th>
-                <th>Turns</th>
-                <th>Cache read</th>
-                <th>Duration</th>
+                <th className="py-2">运行</th>
+                <th>模板</th>
+                <th>尝试次数</th>
+                <th>返工</th>
+                <th>测试</th>
+                <th>外部</th>
+                <th>成本</th>
+                <th>轮次</th>
+                <th>缓存读取</th>
+                <th>耗时</th>
               </tr>
             </thead>
             <tbody>
@@ -60,7 +60,7 @@ export default function Evaluation() {
           </table>
           {data.length === 0 ? (
             <p className="py-6 text-sm text-[var(--muted)]">
-              No runs yet. Start one from the Board.
+              暂无运行。请从看板启动一个任务。
             </p>
           ) : null}
         </CardContent>
@@ -68,7 +68,7 @@ export default function Evaluation() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Prompt evidence</CardTitle>
+          <CardTitle>提示词证据</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
           <p className="text-sm text-[var(--muted)]">
@@ -89,7 +89,7 @@ export default function Evaluation() {
             </details>
           ))}
           {data.length === 0 ? (
-            <p className="text-sm text-[var(--muted)]">No runs yet.</p>
+            <p className="text-sm text-[var(--muted)]">暂无运行。</p>
           ) : null}
         </CardContent>
       </Card>
@@ -121,7 +121,7 @@ function ScorecardCells({ scorecard }: { scorecard?: Scorecard }) {
     return (
       <>
         <td className="text-[var(--muted)]" colSpan={8}>
-          no spans
+          暂无 span 数据
         </td>
       </>
     );
@@ -130,12 +130,12 @@ function ScorecardCells({ scorecard }: { scorecard?: Scorecard }) {
     <>
       <td>{scorecard.attempts}</td>
       <td>{scorecard.rework}</td>
-      <td>{scorecard.test_pass ? 'pass' : 'not passed'}</td>
-      <td>{scorecard.zero_external_calls ? 'none' : scorecard.external_scopes.join(', ')}</td>
+      <td>{scorecard.test_pass ? '通过' : '未通过'}</td>
+      <td>{scorecard.zero_external_calls ? '无' : scorecard.external_scopes.join(', ')}</td>
       <td>${scorecard.cost_usd.toFixed(4)}</td>
       <td>{scorecard.turns}</td>
-      <td>{scorecard.cache_read_input_tokens.toLocaleString()}</td>
-      <td>{Math.round(scorecard.duration_ms)} ms</td>
+      <td>{scorecard.cache_read_input_tokens.toLocaleString('zh-CN')}</td>
+      <td>{Math.round(scorecard.duration_ms)} 毫秒</td>
     </>
   );
 }

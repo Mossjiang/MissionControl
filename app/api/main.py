@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import inspect
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -11,8 +13,12 @@ from app.api.events import router as events_router
 from app.api.knowledge import router as knowledge_router
 from app.api.messages import router as messages_router
 from app.api.prompts import router as prompts_router
+from app.api.routing import router as routing_router
 from app.api.runs import router as runs_router
+from app.events.projection import list_runs
 from app.events.store import EventBus, EventStore
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def create_app(context: AppContext | None = None) -> FastAPI:
@@ -41,8 +47,38 @@ def create_app(context: AppContext | None = None) -> FastAPI:
             runs_root=runs_root,
             chat=chat,
             knowledge_store=getattr(controller, "knowledge_store", None),
+            templates_dir=Path(
+                os.environ.get("TEMPLATES_DIR", str(ROOT / "templates"))
+            ).expanduser().resolve(),
         )
-    app = FastAPI(title="Jira Mission Control")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        controller = context.controller
+        reconcile = getattr(controller, "reconcile_interrupted_runs", None)
+        if callable(reconcile):
+            active = [
+                summary.run_id
+                for summary in list_runs(context.store)
+                if summary.status in ("starting", "in_progress", "stopping")
+            ]
+            try:
+                reconcile(active)
+            except Exception:
+                pass
+        try:
+            yield
+        finally:
+            close = getattr(controller, "close", None)
+            if callable(close):
+                try:
+                    result = close()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    pass
+
+    app = FastAPI(title="Jira Mission Control", lifespan=lifespan)
     app.state.context = context
 
     @app.get("/health")
@@ -55,4 +91,5 @@ def create_app(context: AppContext | None = None) -> FastAPI:
     app.include_router(messages_router)
     app.include_router(knowledge_router)
     app.include_router(prompts_router)
+    app.include_router(routing_router)
     return app

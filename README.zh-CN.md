@@ -69,6 +69,62 @@ npm --prefix web run dev
 
 `projects.yaml` 和 `.env` 都已被 gitignore，不会提交。
 
+## 本地沙箱
+
+要改进 Mission Control 本身时，使用隔离的本地沙箱：它运行 fake Jira MCP、迷你 demo 仓库和真实 Claude Code agent，只使用 `DEMO-*` 工单，不会读写真实 Jira。
+
+```bash
+./dev.sh sandbox        # backend :8788, web :5175
+./dev.sh sandbox-check  # 免费 preflight，不调用模型
+./dev.sh sandbox-smoke  # 端到端跑一张工单（会消耗模型费用）
+./dev.sh sandbox-stop
+```
+
+状态保存在 `sandbox/.state/` 和 `runs-sandbox/`，两者都已 gitignore。工单、生成配置和成本护栏见 `sandbox/README.md`。
+
+沙箱还会准备 `JMC_SELF`：当前工作区的独立快照，带真实的后端和前端测试矩阵。用 `SELF-*` 工单（例如 `SELF-104`）配合 `sandbox-self` 模板即可优化 Mission Control 本身。
+
+## 模型与 Agent 配置
+
+`templates/agents.yaml` 定义连接 profile，模板按阶段引用 profile：
+
+- `standard`：Claude Code + `claude-external`，读取 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_MODEL`；
+- `security`：Claude Code + `claude-internal`，读取 `INTERNAL_ANTHROPIC_BASE_URL`、`INTERNAL_ANTHROPIC_AUTH_TOKEN`、`INTERNAL_ANTHROPIC_MODEL`；
+- 内部端点或凭据缺失时 security 会 fail closed，不会回退外部模型。
+
+新建 Session 时可选择 template，并在 Advanced routing 中为 plan/dev/test 覆盖 agent 和 model。后端会重新校验安全策略，敏感工单只能使用 internal profile。模型配置和连接信息会记录在 `routing_resolved` 事件中，但不会暴露 token 或端点值。
+
+阶段级 `max_tool_calls: 0` 表示不限制工具调用次数；`max_budget_usd: 0` 表示不向 Claude Code 传 USD 预算上限。默认模板保留明确限制，只对确实需要放开探索的阶段使用 0。
+
+### plan 代码预检索（Semble）
+
+plan 阶段可以在生成提示词前，用 [Semble](https://github.com/MinishLab/semble) 在 baseline 仓库上做本地代码检索，把方法级代码片段直接放进提示词，减少 agent 的 grep/read 探索和上下文膨胀。安装是可选、本地的：
+
+```bash
+./dev.sh semble-setup
+```
+
+如果 PyPI 下载超时，可先切镜像，例如 `UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple ./dev.sh semble-setup`。
+
+Semble 纯 CPU、无 API key，模型很小并缓存在本机；查询阶段不会把代码发到外部服务。源码会镜像到 `~/.cache/jira-mission-control/code-mirror/<project>`，避免每次检索都去 stat `/mnt/d`；baseline commit 不变时复用已有镜像，可用 `SEMPLE_MIRROR_ROOT` 覆盖位置。如果二进制或模型缺失，plan 会记录一条 `code_search` 事件并回退到普通探索。可在 `projects.yaml` 中按项目调整：
+
+```yaml
+code_search:
+  enabled: true
+  top_k: 10
+  max_snippet_lines: 30
+  max_chars: 12000
+  queries:
+    - "{summary} {ticket}"
+    - "物资出库 红字 下推 项目归属 项目库"
+```
+
+注入的候选路径相对于当前 plan 工作区；提示词会要求 agent 只读候选范围或前后少量行，不再做仓库级 Grep/Glob。
+
+成本、轮次或工具调用达到限额时，run 会打开 **limit gate**，不会自动失败或自动重试。可选：继续同一 agent 会话和工作区（`--resume` / `--session-id`）、总结当前结果后用新会话在同一工作区重启、或终止。继续时会显示追加后的限额。
+
+正在执行的 plan/dev/test attempt 可以在 Session 头部直接 **Terminate**。后端会向 agent 进程组发送 `SIGTERM`，必要时再升级到 `SIGKILL`；run 以 `blocked` 结束，工作区、补丁和日志保留，不打开 retry gate。后端正常关闭时会先停止活跃 agent；下次启动会对中断的 run 做收敛，并且只有在校验 PID 启动时间和 run/attempt 标记后才终止遗留进程。
+
 ## Jira MCP
 
 Jira 6.0.5 使用账号密码认证，没有 API Token。MCP server 在：

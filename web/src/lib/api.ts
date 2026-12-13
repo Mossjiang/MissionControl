@@ -20,9 +20,45 @@ export type RunSummary = {
   updated_at: string;
   attempts: number;
   last_event_type: string;
+  project_id?: string | null;
 };
 
-export type RunAction = 'approve' | 'reject' | 'retry' | 'abort';
+export type RunAction =
+  | 'approve'
+  | 'reject'
+  | 'retry'
+  | 'abort'
+  | 'stop'
+  | 'limit-continue'
+  | 'limit-restart';
+
+export type RoutingStage = {
+  agent: string | null;
+  provider: string | null;
+  model: string | null;
+  internal: boolean | null;
+  profile: string | null;
+  base_url_env: string | null;
+  auth_token_env: string | null;
+};
+
+export type RoutingTemplate = {
+  name: string;
+  sensitivity: string | null;
+  internal_only: boolean;
+  orchestrator: RoutingStage;
+  stages: Record<'plan' | 'dev' | 'test', RoutingStage>;
+};
+
+export type RoutingOptions = {
+  agents: string[];
+  templates: RoutingTemplate[];
+};
+
+export type StageOverride = {
+  agent?: 'claude-code' | 'dsh';
+  model?: string;
+};
 
 export type Scorecard = {
   available: boolean;
@@ -81,11 +117,25 @@ export function fetchRuns(): Promise<RunSummary[]> {
 
 export function startRun(
   ticketKey: string,
+  options?: {
+    template?: string;
+    stage_overrides?: Record<string, StageOverride>;
+  },
 ): Promise<{ run_id: string; status: string; interrupt: unknown[] }> {
   return request('/runs', {
     method: 'POST',
-    body: JSON.stringify({ ticket_key: ticketKey }),
+    body: JSON.stringify({
+      ticket_key: ticketKey,
+      ...(options?.template ? { template: options.template } : {}),
+      ...(options?.stage_overrides
+        ? { stage_overrides: options.stage_overrides }
+        : {}),
+    }),
   });
+}
+
+export function fetchRoutingOptions(): Promise<RoutingOptions> {
+  return request<RoutingOptions>('/routing/options');
 }
 
 export function fetchRun(runId: string): Promise<RunSummary> {

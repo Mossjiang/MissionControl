@@ -123,7 +123,7 @@ export function RunGraph({
         </p>
         <div className="flex items-center gap-2">
           <span className="text-[11px] text-[var(--muted)]">
-            {model.nodes.length} nodes · {model.edges.length} edges
+            {model.nodes.length} 个节点 · {model.edges.length} 条边
           </span>
           {model.known ? (
             <button
@@ -143,7 +143,7 @@ export function RunGraph({
       ) : (
         <div
           ref={containerRef}
-          aria-label="Run execution graph"
+          aria-label="运行执行图"
           className={`overflow-auto rounded-lg border border-[var(--border)] bg-[#fcfcfa] p-2 ${
             expanded ? 'max-h-none' : 'max-h-[32rem]'
           }`}
@@ -151,7 +151,7 @@ export function RunGraph({
         />
       )}
       {model.known && !svg && !error ? (
-        <p className="text-xs text-[var(--muted)]">Rendering execution graph…</p>
+        <p className="text-xs text-[var(--muted)]">正在渲染执行图…</p>
       ) : null}
       {error ? (
         <p className="text-xs text-[var(--danger)]">

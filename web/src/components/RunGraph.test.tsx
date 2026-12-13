@@ -8,7 +8,7 @@ import type { RunEvent, RunSummary } from '../lib/api';
 const mermaid = vi.hoisted(() => ({
   initialize: vi.fn(),
   render: vi.fn(async (_id: string, source: string) => ({
-    svg: `<svg data-has-approve="${source.includes('approve')}"></svg>`,
+    svg: `<svg data-has-approve="${source.includes('批准')}"></svg>`,
   })),
 }));
 
@@ -69,7 +69,7 @@ test('re-renders the mermaid source when a gate event arrives', async () => {
 
   await waitFor(() => expect(mermaid.render).toHaveBeenCalled());
   expect(
-    mermaid.render.mock.calls.some(([, source]) => source.includes('approve')),
+    mermaid.render.mock.calls.some(([, source]) => source.includes('批准')),
   ).toBe(false);
 
   rerender(
@@ -98,7 +98,7 @@ test('re-renders the mermaid source when a gate event arrives', async () => {
 
   await waitFor(() =>
     expect(
-      mermaid.render.mock.calls.some(([, source]) => source.includes('approve')),
+      mermaid.render.mock.calls.some(([, source]) => source.includes('批准')),
     ).toBe(true),
   );
 });

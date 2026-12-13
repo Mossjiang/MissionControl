@@ -16,6 +16,7 @@ const runs: RunSummary[] = [
     updated_at: '2026-12-07T00:00:00Z',
     attempts: 1,
     last_event_type: 'attempt_started',
+    project_id: 'DEMO_PROJECT',
   },
   {
     run_id: 'DEMO-2',
@@ -52,11 +53,13 @@ test('groups runs into board columns', async () => {
 
   expect(await screen.findByText('DEMO-1')).toBeInTheDocument();
   expect(screen.getByText('DEMO-2')).toBeInTheDocument();
-  expect(screen.getByText('In Progress')).toBeInTheDocument();
-  expect(screen.getByText('Blocked')).toBeInTheDocument();
-  expect(screen.getByText('security')).toBeInTheDocument();
-  expect(screen.getByRole('link', { name: 'New session' })).toBeInTheDocument();
+  expect(screen.getByRole('heading', { name: '进行中' })).toBeInTheDocument();
+  expect(screen.getByRole('heading', { name: '阻塞' })).toBeInTheDocument();
+  expect(screen.getByText('安全')).toBeInTheDocument();
+  expect(screen.getByText('DEMO_PROJECT')).toBeInTheDocument();
+  expect(screen.getByText('未定位项目')).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: '新建任务' })).toBeInTheDocument();
   expect(
-    screen.queryByRole('button', { name: 'Start run' }),
+    screen.queryByRole('button', { name: '启动任务' }),
   ).not.toBeInTheDocument();
 });

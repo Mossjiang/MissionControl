@@ -1,6 +1,7 @@
 import json
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -81,6 +82,8 @@ class FakeExecutor:
                 tool_calls=40,
                 cap_hit="max_tool_calls",
                 cost_usd=1.25,
+                cumulative_cost_usd=1.25,
+                session_id="session-1",
             )
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
         if self.behavior not in ("missing",):
@@ -130,6 +133,7 @@ def make_spec(
     required: list[str] | None = None,
     test_plan: TestPlan | None = None,
     initial_patch: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> AttemptSpec:
     artifact_dir = tmp_path / "artifacts" / "a1"
     return AttemptSpec(
@@ -142,6 +146,7 @@ def make_spec(
         required_artifacts=required if required is not None else ["diff_summary.md"],
         test_plan=test_plan,
         initial_patch=initial_patch,
+        cancel_event=cancel_event,
     )
 
 
@@ -209,8 +214,14 @@ def test_tool_budget_stop_checkpoints_patch_and_manifest(
 
     assert result.accepted is False
     assert result.failure_class == "dev_tool_budget_exceeded"
-    assert "dev_tool_budget_exceeded" in result.reason
+    assert "limit_exceeded" in result.reason
+    assert result.limit_kind == "max_tool_calls"
     assert result.cap_hit == "max_tool_calls"
+    assert result.limit_kind == "max_tool_calls"
+    assert result.session_id == "session-1"
+    assert result.resumable is True
+    assert result.limit_summary_ref == "artifacts/a1/limit_summary.md"
+    assert (artifact_dir / "limit_summary.md").exists()
     assert result.tool_calls == 40
     assert result.turns == 30
     assert result.cost_usd == 1.25
@@ -237,6 +248,75 @@ def test_tool_budget_stop_checkpoints_patch_and_manifest(
     assert status.stdout.strip() == ""
     assert result.result_commit != base_commit
     assert (artifact_dir / "manifest.json").exists()
+
+
+def test_resumed_attempt_reuses_worktree_and_uses_cost_delta(
+    repo: Path, base_commit: str, tmp_path: Path
+) -> None:
+    first_artifact = tmp_path / "artifacts" / "a1"
+    first = AttemptRunner(
+        GitWorkspace(repo, tmp_path / "worktrees"),
+        executor=FakeExecutor("budget", first_artifact),
+        synthesize_manifest=True,
+    ).run(make_spec(repo, base_commit, tmp_path))
+
+    class ResumeExecutor:
+        def run(self, spec, *, cwd: Path, log_path: Path, cancel_event=None):
+            log_path.write_text("resumed\n", encoding="utf-8")
+            head = git(cwd, "rev-parse", "HEAD")
+            (log_path.parent / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "run_id": "run-1",
+                        "attempt_id": "a2",
+                        "stage": "dev",
+                        "result_commit": head,
+                        "artifacts": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return CommandResult(
+                runtime="wsl",
+                command="resume",
+                cwd=str(cwd),
+                status="success",
+                exit_code=0,
+                stdout="",
+                stderr="",
+                duration_ms=1,
+                cost_usd=3.0,
+                cumulative_cost_usd=3.0,
+                session_id="session-1",
+            )
+
+    second_artifact = tmp_path / "artifacts" / "a2"
+    second = AttemptRunner(
+        GitWorkspace(repo, tmp_path / "worktrees"),
+        executor=ResumeExecutor(),
+    ).run(
+        AttemptSpec(
+            run_id="run-1",
+            attempt_id="a2",
+            stage="dev",
+            base_commit=base_commit,
+            agent=AgentRunSpec(
+                command=["true"], runtime="wsl", resume_session_id="session-1"
+            ),
+            artifact_dir=second_artifact,
+            required_artifacts=[],
+            resume_worktree=first.worktree_path,
+            resume_worktree_branch=first.worktree_branch,
+            prior_cumulative_cost_usd=1.25,
+            cost_is_session_cumulative=True,
+        )
+    )
+
+    assert second.accepted is True
+    assert second.worktree_path == first.worktree_path
+    assert second.cost_usd == pytest.approx(1.75)
+    assert second.cumulative_cost_usd == pytest.approx(3.0)
+    assert not (tmp_path / "worktrees" / "a2").exists()
 
 
 def test_mismatched_result_commit_is_rejected(
@@ -419,3 +499,75 @@ def test_plan_stage_does_not_require_a_commit(
 
     assert result.accepted is True
     assert result.result_commit == base_commit
+
+
+def test_cancel_event_reaches_executor_and_marks_attempt_cancelled(
+    repo: Path, base_commit: str, tmp_path: Path
+) -> None:
+    cancel_event = threading.Event()
+
+    class CancelExecutor:
+        def __init__(self) -> None:
+            self.seen: threading.Event | None = None
+
+        def run(self, spec, *, cwd: Path, log_path: Path, cancel_event=None):
+            self.seen = cancel_event
+            assert cancel_event is not None
+            cancel_event.set()
+            return CommandResult(
+                runtime="fake",
+                command="fake",
+                cwd=str(cwd),
+                status="cancelled",
+                exit_code=-15,
+                stdout="",
+                stderr="",
+                duration_ms=1,
+            )
+
+    executor = CancelExecutor()
+    runner = AttemptRunner(
+        GitWorkspace(repo, tmp_path / "worktrees"),
+        executor=executor,
+    )
+
+    result = runner.run(
+        make_spec(repo, base_commit, tmp_path, cancel_event=cancel_event)
+    )
+
+    assert executor.seen is cancel_event
+    assert result.accepted is False
+    assert result.cancelled is True
+    assert result.failure_class == "agent_cancelled"
+    assert "agent cancelled" in result.reason
+    assert result.limit_kind is None
+    assert (tmp_path / "artifacts" / "a1" / "failed.patch").exists()
+
+
+def test_late_cancel_overrides_a_successful_agent_result(
+    repo: Path, base_commit: str, tmp_path: Path
+) -> None:
+    cancel_event = threading.Event()
+
+    class LateStopExecutor(FakeExecutor):
+        def run(self, spec, *, cwd: Path, log_path: Path, cancel_event=None):
+            result = super().run(
+                spec, cwd=cwd, log_path=log_path, cancel_event=cancel_event
+            )
+            assert cancel_event is not None
+            cancel_event.set()
+            return result
+
+    runner = AttemptRunner(
+        GitWorkspace(repo, tmp_path / "worktrees"),
+        executor=LateStopExecutor("good", tmp_path / "artifacts" / "a1"),
+    )
+
+    result = runner.run(
+        make_spec(repo, base_commit, tmp_path, cancel_event=cancel_event)
+    )
+
+    assert result.accepted is False
+    assert result.cancelled is True
+    assert result.failure_class == "agent_cancelled"
+    assert "agent cancelled" in result.reason

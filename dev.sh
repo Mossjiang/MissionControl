@@ -8,6 +8,14 @@
 #   ./dev.sh restart
 #   ./dev.sh status
 #   ./dev.sh logs [backend|web]
+#   ./dev.sh semble-setup  # install the optional local code-search venv
+#   ./dev.sh sandbox       # start the isolated DEMO sandbox (fake Jira)
+#   ./dev.sh sandbox-stop
+#   ./dev.sh sandbox-status
+#   ./dev.sh sandbox-restart
+#   ./dev.sh sandbox-check # free preflight, no model calls
+#   ./dev.sh sandbox-smoke # real-agent end-to-end run (spends money)
+#   ./dev.sh sandbox-reset # wipe sandbox state and re-bootstrap
 #
 # State (pid files and logs) lives in .dev/ and is gitignored.
 set -euo pipefail
@@ -15,12 +23,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-BACKEND_PORT=8787
-WEB_PORT=5174
+BACKEND_PORT="${BACKEND_PORT:-8787}"
+WEB_PORT="${WEB_PORT:-5174}"
 BACKEND_URL="http://127.0.0.1:${BACKEND_PORT}"
 WEB_URL="http://127.0.0.1:${WEB_PORT}"
 
-STATE_DIR="$ROOT/.dev"
+STATE_DIR="${STATE_DIR:-$ROOT/.dev}"
+ENV_FILE="${ENV_FILE:-$ROOT/.env}"
+VITE_MODE="${VITE_MODE:-development}"
 BACKEND_PID_FILE="$STATE_DIR/backend.pid"
 WEB_PID_FILE="$STATE_DIR/web.pid"
 BACKEND_LOG="$STATE_DIR/backend.log"
@@ -86,13 +96,13 @@ start_backend() {
   port_busy "$BACKEND_PORT" &&
     fail "port $BACKEND_PORT is already in use: $(port_owner "$BACKEND_PORT")"
   [ -x "$UVICORN" ] || fail "missing $UVICORN; run: uv sync"
-  [ -f "$ROOT/.env" ] || fail "missing .env; copy .env.example to .env and fill it in"
+  [ -f "$ENV_FILE" ] || fail "missing $ENV_FILE; copy .env.example to .env or run ./dev.sh sandbox-check"
   mkdir -p "$STATE_DIR"
 
   nohup "$UVICORN" app.main:app \
     --host 0.0.0.0 \
     --port "$BACKEND_PORT" \
-    --env-file "$ROOT/.env" \
+    --env-file "$ENV_FILE" \
     >"$BACKEND_LOG" 2>&1 </dev/null &
   pid=$!
   echo "$pid" >"$BACKEND_PID_FILE"
@@ -127,7 +137,7 @@ start_web() {
 
   (
     cd "$ROOT/web"
-    nohup "$VITE" --host 0.0.0.0 --port "$WEB_PORT" --strictPort \
+    nohup "$VITE" --host 0.0.0.0 --port "$WEB_PORT" --strictPort --mode "$VITE_MODE" \
       >"$WEB_LOG" 2>&1 </dev/null &
     echo "$!" >"$WEB_PID_FILE"
   )
@@ -183,7 +193,13 @@ do_start() {
   say "  Web UI  $WEB_URL"
   say "  API     $BACKEND_URL"
   say "  Logs    $STATE_DIR/backend.log, $STATE_DIR/web.log"
-  say "  Stop    ./dev.sh stop"
+  if [ "${SANDBOX:-0}" = "1" ]; then
+    say "  Mode    sandbox — fake Jira, DEMO-*/SELF-* tickets only"
+    say "  Runs    $ROOT/runs-sandbox"
+    say "  Stop    ./dev.sh sandbox-stop"
+  else
+    say "  Stop    ./dev.sh stop"
+  fi
 }
 
 do_stop() {
@@ -236,8 +252,122 @@ do_logs() {
   esac
 }
 
+do_semble_setup() {
+  local venv="$ROOT/.semble-venv"
+  command -v uv >/dev/null 2>&1 || fail "uv is required"
+  if [ ! -x "$venv/bin/python" ]; then
+    uv venv "$venv" --python 3.12
+  fi
+  uv pip install --python "$venv/bin/python" "semble>=0.9,<0.10"
+  "$venv/bin/semble" --version
+  # Download/cache the small embedding models once, while network is available.
+  local warm="$(mktemp -d)"
+  printf 'def warmup():\n    return 1\n' >"$warm/a.py"
+  "$venv/bin/semble" search "warmup" "$warm" --top-k 1 --format json >/dev/null
+  rm -rf "$warm"
+  say "Semble ready: $venv/bin/semble"
+  say "Set SEMPLE_BIN to override the binary path."
+
+  if [ -x "$ROOT/.venv/bin/python" ] && [ -f "$ROOT/projects.yaml" ]; then
+    say "Warming source mirrors (first run may take a few minutes)…"
+    "$ROOT/.venv/bin/python" - <<'PY'
+import os
+from pathlib import Path
+from app.config.loader import load_registry
+from app.execution.code_search import SourceMirror
+
+path = Path("projects.yaml")
+mirror_root = Path(
+    os.environ.get(
+        "SEMPLE_MIRROR_ROOT",
+        str(Path.home() / ".cache" / "jira-mission-control" / "code-mirror"),
+    )
+)
+mirror = SourceMirror(mirror_root)
+for project_id, project in load_registry(path).projects.items():
+    config = project.code_search
+    if not config.enabled or not config.mirror:
+        continue
+    try:
+        status = mirror.prepare(
+            Path(project.repo_path),
+            key=project_id,
+            extensions=config.mirror_extensions,
+            exclude_dirs=config.mirror_exclude_dirs,
+        )
+    except Exception as exc:
+        print(f"mirror {project_id}: failed: {exc}")
+        continue
+    print(
+        f"mirror {project_id}: {status.status} "
+        f"files={status.files} bytes={status.bytes} "
+        f"({status.duration_ms} ms)"
+    )
+PY
+  fi
+}
+
+sandbox_env() {
+  export SANDBOX=1
+  export ENV_FILE="$ROOT/.env.sandbox"
+  export STATE_DIR="$ROOT/sandbox/.state/dev"
+  export BACKEND_PORT="${SANDBOX_BACKEND_PORT:-8788}"
+  export WEB_PORT="${SANDBOX_WEB_PORT:-5175}"
+  export VITE_MODE=sandbox
+}
+
+sandbox_python() {
+  [ -x "$ROOT/.venv/bin/python" ] || fail "missing $ROOT/.venv/bin/python; run: uv sync"
+  printf '%s\n' "$ROOT/.venv/bin/python"
+}
+
+do_sandbox() {
+  local python
+  python="$(sandbox_python)"
+  "$python" "$ROOT/sandbox/bootstrap.py"
+  sandbox_env
+  exec "$ROOT/dev.sh" start
+}
+
+do_sandbox_stop() {
+  sandbox_env
+  exec "$ROOT/dev.sh" stop
+}
+
+do_sandbox_status() {
+  sandbox_env
+  exec "$ROOT/dev.sh" status
+}
+
+do_sandbox_restart() {
+  sandbox_env
+  exec "$ROOT/dev.sh" restart
+}
+
+do_sandbox_check() {
+  local python
+  python="$(sandbox_python)"
+  "$python" "$ROOT/sandbox/bootstrap.py"
+  "$python" "$ROOT/sandbox/check.py"
+}
+
+do_sandbox_smoke() {
+  local python
+  python="$(sandbox_python)"
+  "$python" "$ROOT/sandbox/bootstrap.py"
+  "$python" "$ROOT/sandbox/smoke.py" "$@"
+}
+
+do_sandbox_reset() {
+  sandbox_env
+  "$ROOT/dev.sh" stop || true
+  local python
+  python="$(sandbox_python)"
+  "$python" "$ROOT/sandbox/bootstrap.py" --reset
+}
+
 usage() {
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 case "${1:-start}" in
@@ -249,6 +379,14 @@ case "${1:-start}" in
     ;;
   status) do_status ;;
   logs) do_logs "${2:-all}" ;;
+  semble-setup) do_semble_setup ;;
+  sandbox) do_sandbox ;;
+  sandbox-stop) do_sandbox_stop ;;
+  sandbox-status) do_sandbox_status ;;
+  sandbox-restart) do_sandbox_restart ;;
+  sandbox-check) do_sandbox_check ;;
+  sandbox-smoke) do_sandbox_smoke "${@:2}" ;;
+  sandbox-reset) do_sandbox_reset ;;
   help | -h | --help) usage ;;
   *)
     usage
